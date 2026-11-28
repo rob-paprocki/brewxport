@@ -170,6 +170,27 @@ public actor PackageCatalog {
         }
     }
 
+    /// Brings package data up to date (`PackageDataUpdating.updatePackageData()`: Homebrew's `brew update`) on every
+    /// engine that has it, one after another; the others are never asked. An update check calls it first, so an
+    /// update that's only in a third-party tap shows. True when at least one ran, whatever its exit code (a
+    /// `brew update` that exits 1 has usually still merged every tap but one, so the check reads the lists again);
+    /// false when none could start (Homebrew isn't installed, demo mode), or there was none to ask. Those errors are
+    /// swallowed on purpose: the check carries on with the package data it has, and the list it loads next says
+    /// what's wrong with an engine that's broken.
+    public func updatePackageData() async -> Bool {
+        var updated = false
+        for engine in engines {
+            guard let updating = engine as? any PackageDataUpdating else { continue }
+            do {
+                try await updating.updatePackageData()
+                updated = true
+            } catch {
+                // Swallowed, as said above.
+            }
+        }
+        return updated
+    }
+
     private func collect(_ query: CatalogQuery) async -> CatalogResult {
         var outcomes: [EngineOutcome] = []
         for await outcome in stream(query) { outcomes.append(outcome) }

@@ -42,6 +42,43 @@ import BrewxPortRun
         ])
     }
 
+    /// A Homebrew update plan as the planner makes it: its refresh first.
+    static func homebrewUpgrades(_ requests: [ActionRequest], order: [EngineID] = F.order) -> [RunStep] {
+        ActionPlanner.make(requests, engines: F.engines, order: order).steps
+    }
+
+    @Test func standardUserDropsHomebrewRefreshWithTheCasksItWasFor() {
+        // Only casks: the refresh has nothing left to run before, so it goes too, and the note names only the cask.
+        let casks = Self.homebrewUpgrades([F.request(.upgrade, .homebrew, .cask, "zoom")])
+        #expect(casks.map(\.isHomebrewRefresh) == [true, false])
+        let (kept, notes) = RunPreflight.filter(casks, helperState: .enabled, isAdministrator: false)
+        #expect(kept.isEmpty)
+        #expect(notes == ["Skipped Homebrew casks: zoom: they need an administrator account, and this one isn't."])
+
+        // A formula too: the refresh stays, before it.
+        let mixed = Self.homebrewUpgrades([F.request(.upgrade, .homebrew, .formula, "wget"),
+                                           F.request(.upgrade, .homebrew, .cask, "zoom")])
+        #expect(mixed.count == 3)
+        let (mixedKept, mixedNotes) = RunPreflight.filter(mixed, helperState: .enabled, isAdministrator: false)
+        #expect(mixedKept == [mixed[0], mixed[1]])
+        #expect(mixedKept.map(\.isHomebrewRefresh) == [true, false])
+        #expect(mixedKept.map(\.spec.arguments) == [["update"], ["upgrade", "wget"]])
+        #expect(mixedNotes == ["Skipped Homebrew casks: zoom: they need an administrator account, and this one isn't."])
+
+        // Another manager's steps after a lone refresh don't keep it (on Intel, nanobrew's come after Homebrew's).
+        let withNanobrew = Self.homebrewUpgrades([F.request(.upgrade, .homebrew, .cask, "zoom"),
+                                                  F.request(.upgrade, .nanobrew, .formula, "ripgrep")],
+                                                 order: PackageCatalog.defaultOrder(for: .x86_64))
+        #expect(withNanobrew.map(\.spec.arguments) == [["update"], ["upgrade", "--cask", "zoom"],
+                                                       ["upgrade", "ripgrep"]])
+        let (otherKept, otherNotes) = RunPreflight.filter(withNanobrew, helperState: .enabled, isAdministrator: false)
+        #expect(otherKept.map(\.spec.arguments) == [["upgrade", "ripgrep"]])
+        #expect(otherNotes == ["Skipped Homebrew casks: zoom: they need an administrator account, and this one isn't."])
+
+        // An administrator keeps the refresh with the casks.
+        #expect(RunPreflight.filter(casks, helperState: .enabled, isAdministrator: true).steps == casks)
+    }
+
     @Test func standardUserWithOnlyUserStepsHasNoNote() {
         let (kept, notes) = RunPreflight.filter([F.formula()], helperState: nil, isAdministrator: false)
         #expect(kept == [F.formula()])

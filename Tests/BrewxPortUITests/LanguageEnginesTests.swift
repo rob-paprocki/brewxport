@@ -1013,11 +1013,14 @@ final class SettablePath: PathResolving, @unchecked Sendable {
         #expect(model.keptRuntimeNote(for: .uv) == nil)
         model.perform(.update, on: [Self.wget.id])
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1"])
+        // Homebrew's refresh (step 0) is a Homebrew update step too, so it gets the same environment as wget's.
+        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1", "1"])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         #expect(await waitUntil { !model.run.isRunning })
         #expect(model.installRequests([ActionRequest(operation: .upgrade, package: Self.wget)], origin: .background))
         #expect(await waitUntil { executor.runs.count == 2 })
-        #expect(executor.runs[1].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1"])
+        #expect(executor.runs[1].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1", "1"])
+        #expect(executor.runs[1].steps.first?.isHomebrewRefresh == true)
     }
 
     /// Until the engines have said which runtimes their tools run on (at launch, before Installed has loaded, and while
@@ -1036,17 +1039,19 @@ final class SettablePath: PathResolving, @unchecked Sendable {
         let model = BrewxPortAppModel(services: F.services(catalog: catalog, executor: executor,
                                                           engines: PlanFixtures.engines + [pipx]))
         let upgrade = [ActionRequest(operation: .upgrade, package: Self.wget)]
-        // Nothing loaded yet.
+        // Nothing loaded yet. Homebrew's refresh (step 0) gets the same environment as wget's step, every run.
         #expect(model.installRequests(upgrade, origin: .background))
         #expect(await waitUntil { executor.runs.count == 1 && !model.run.isRunning })
-        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1"])
+        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1", "1"])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         // Installed has loaded, and pipx hasn't answered yet: still off, and no page says anything yet.
         model.refreshLists()
         #expect(await waitUntil { gate.waiting == 1 })
         #expect(model.keptRuntimeNote(for: .pipx) == nil)
         #expect(model.installRequests(upgrade, origin: .background))
         #expect(await waitUntil { executor.runs.count == 2 && !model.run.isRunning })
-        #expect(executor.runs[1].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1"])
+        #expect(executor.runs[1].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1", "1"])
+        #expect(executor.runs[1].steps.first?.isHomebrewRefresh == true)
         // pipx's tools run on no Python: as before. (Each run's end reloads Installed and asks again; the gate holds
         // only the asks so far.)
         pipx.usesGate = nil
@@ -1055,7 +1060,8 @@ final class SettablePath: PathResolving, @unchecked Sendable {
         #expect(await waitUntil { !model.keptRuntimesPending })
         #expect(model.installRequests(upgrade, origin: .background))
         #expect(await waitUntil { executor.runs.count == 3 })
-        #expect(executor.runs[2].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == [nil])
+        #expect(executor.runs[2].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == [nil, nil])
+        #expect(executor.runs[2].steps.first?.isHomebrewRefresh == true)
     }
 
     /// Installed couldn't list Homebrew: finding no dependency-only runtime then says nothing, so Homebrew's updates
@@ -1076,7 +1082,9 @@ final class SettablePath: PathResolving, @unchecked Sendable {
         let upgrade = [ActionRequest(operation: .upgrade, package: Self.wget)]
         #expect(model.installRequests(upgrade, origin: .background))
         #expect(await waitUntil { executor.runs.count == 1 && !model.run.isRunning })
-        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1"])
+        // Homebrew's refresh (step 0) gets the same environment as wget's step, every run.
+        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1", "1"])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         // The run's end reloaded Installed, and Homebrew still couldn't list: still off.
         await model.installed.settled()
         #expect(model.keptRuntimesPending)
@@ -1087,7 +1095,8 @@ final class SettablePath: PathResolving, @unchecked Sendable {
         #expect(await waitUntil { !model.keptRuntimesPending })
         #expect(model.installRequests(upgrade, origin: .background))
         #expect(await waitUntil { executor.runs.count == 2 })
-        #expect(executor.runs[1].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == [nil])
+        #expect(executor.runs[1].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == [nil, nil])
+        #expect(executor.runs[1].steps.first?.isHomebrewRefresh == true)
     }
 
     /// No language tool runs on a dependency-only runtime (or the runtime was asked for): Homebrew's steps are as
@@ -1104,7 +1113,9 @@ final class SettablePath: PathResolving, @unchecked Sendable {
         #expect(plain.keptRuntimeNote(for: .pipx) == nil)
         plain.perform(.update, on: [Self.wget.id])
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == [nil])
+        // Neither Homebrew's refresh (step 0) nor wget's step gets it.
+        #expect(executor.runs[0].steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == [nil, nil])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
 
         // Asked for (not a dependency): nothing to keep, and pipx isn't even asked.
         let onRequest = Self.formula("python@3.15", "3.15.2")

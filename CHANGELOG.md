@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-11-28
+
+**Upgrading:** Nothing to do. BrewxPort now runs `brew update` every time it checks for updates and before every Homebrew update, so Homebrew can update itself even with Notify me. The first check may take a little longer while Homebrew and its taps catch up.
+
+### Fixed
+
+- Update checks and Homebrew update runs now start with `brew update`, so Homebrew and its taps are up to date before anything is checked or updated. BrewxPort never ran it before, so Homebrew didn't update itself, and new versions from third-party taps, like `hashicorp/tap/terraform`, waited until you ran `brew update` in Terminal.
+- An export that finishes after you've closed BrewxPort's window opens the window again to show its save panel. Before, the panel waited out of sight and held back automatic updates.
+
 ## [0.8.1] - 2026-11-28
 
 **Upgrading:** Nothing to do.

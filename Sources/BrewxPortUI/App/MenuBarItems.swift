@@ -102,7 +102,7 @@ public enum MenuBarItem: Equatable, Sendable {
             return (engine, requests.count, !requests.allSatisfy(model.background.isPasswordFree))
         }
         let total = managers.reduce(0) { $0 + $1.count }
-        guard total > 0 else { return [.text(emptyText(model.updates))] }
+        guard total > 0 else { return [.text(emptyText(model))] }
         let enabled = model.canMenuUpdate
         var items: [MenuBarItem] = [.text(total == 1 ? "1 update" : "\(total) updates")]
         for manager in managers {
@@ -114,12 +114,14 @@ public enum MenuBarItem: Equatable, Sendable {
         return items
     }
 
-    /// Never "up to date" while the answers are still coming, or when a manager couldn't be checked. Otherwise Updates'
-    /// own empty page decides (`UpdatesModel.emptyTitle`): "Nothing else to update" when some packages couldn't be
-    /// looked up (R6, naming their managers) or updates are held back, "Everything is up to date" only when neither.
-    private static func emptyText(_ updates: UpdatesModel) -> String {
+    /// Never "up to date" while Updates is checking (its answers are still coming, or a check's `brew update` goes
+    /// before them: `checkingForUpdates`), or when a manager couldn't be checked. Otherwise Updates' own empty page
+    /// decides (`UpdatesModel.emptyTitle`): "Nothing else to update" when some packages couldn't be looked up (R6,
+    /// naming their managers) or updates are held back, "Everything is up to date" only when neither.
+    private static func emptyText(_ model: BrewxPortAppModel) -> String {
+        let updates = model.updates
         let list = updates.list
-        if list.loading { return "Checking for updates…" }
+        if model.checkingForUpdates { return "Checking for updates…" }
         let failed = list.order.filter(list.failedEngines.contains).map(\.displayName)
         if !failed.isEmpty { return "No updates found. Couldn't check \(failed.joined(separator: ", "))" }
         let partly = list.order.filter { list.unchecked[$0].map { !$0.isEmpty } ?? false }

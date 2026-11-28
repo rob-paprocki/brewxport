@@ -313,6 +313,8 @@ final class FakeCatalog: PackageQuerying, @unchecked Sendable {
         var result: Result<PackageDetails, EngineError>
         var delay: Duration = .zero
         var hang = false
+        /// Answers only once the gate is released.
+        var gate: Gate?
     }
 
     private let lock = NSLock()
@@ -328,6 +330,29 @@ final class FakeCatalog: PackageQuerying, @unchecked Sendable {
         get { lock.withLock { _taps } }
         set { lock.withLock { _taps = newValue } }
     }
+
+    private var _refreshResult = false
+    private var _refreshCalls = 0
+    private var _refreshGate: Gate?
+    private var _log: [String] = []
+
+    /// What `updatePackageData()` answers, read once its gate (if any) is released: true is Homebrew's `brew update`
+    /// finishing. False by default, as with no Homebrew, so a check reads the lists as it did before checks refreshed.
+    var refreshResult: Bool {
+        get { lock.withLock { _refreshResult } }
+        set { lock.withLock { _refreshResult = newValue } }
+    }
+    /// How often `updatePackageData()` was asked.
+    var refreshCalls: Int { lock.withLock { _refreshCalls } }
+    /// When set, `updatePackageData()` counts the call at once but answers only once the gate is released (a
+    /// `brew update` still going).
+    var refreshGate: Gate? {
+        get { lock.withLock { _refreshGate } }
+        set { lock.withLock { _refreshGate = newValue } }
+    }
+    /// The refreshes ("refresh") and the queries (`stream`'s, as "outdated", "installed", "search(…)"), in the order
+    /// they were asked.
+    var log: [String] { lock.withLock { _log } }
 
     private static func key(_ query: CatalogQuery) -> String { String(describing: query) }
 
@@ -380,6 +405,7 @@ final class FakeCatalog: PackageQuerying, @unchecked Sendable {
     func stream(_ query: CatalogQuery) -> AsyncStream<EngineOutcome> {
         let plan = lock.withLock { () -> [EngineID: Script]? in
             _queries.append(query)
+            _log.append(Self.key(query))
             return scripts[Self.key(query)]
         }
         // A query no test scripted is a bug in the test or the code under test, never a silent empty answer. A
@@ -420,6 +446,16 @@ final class FakeCatalog: PackageQuerying, @unchecked Sendable {
 
     func installedTaps() async throws -> [String] { try taps.get() }
 
+    func updatePackageData() async -> Bool {
+        let gate = lock.withLock { () -> Gate? in
+            _refreshCalls += 1
+            _log.append("refresh")
+            return _refreshGate
+        }
+        if let gate { await gate.wait() }
+        return refreshResult
+    }
+
     func info(_ ref: PackageRef) async throws -> PackageDetails {
         let script = lock.withLock { () -> InfoScript? in
             _infoCalls.append(ref)
@@ -431,6 +467,7 @@ final class FakeCatalog: PackageQuerying, @unchecked Sendable {
             throw CancellationError()
         }
         if script.delay > .zero { try await Task.sleep(for: script.delay) }
+        if let gate = script.gate { await gate.wait() }
         return try script.result.get()
     }
 }

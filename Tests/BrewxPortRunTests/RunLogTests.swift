@@ -123,4 +123,52 @@ import BrewxPortCore
                                              "Skipped: the MacPorts catalogue refresh failed.", "Done."])
         #expect(waited.lines[2].isError)
     }
+
+    @Test func homebrewRefreshIsLoggedByItsTitleAndItsFailureSaysTheUpdatesStillRun() {
+        let brew = URL(fileURLWithPath: "/opt/homebrew/bin/brew")
+        let refresh = RunStep.homebrewRefresh(CommandSpec(executable: brew, arguments: ["update"], needsRoot: false))
+        let upgrade = RunStep(engine: .homebrew, operation: .upgrade,
+                              spec: CommandSpec(executable: brew, arguments: ["upgrade", "wget"], needsRoot: false),
+                              title: "Homebrew: wget",
+                              refs: [PackageRef(engine: .homebrew, kind: .formula, name: "wget")])
+        #expect(refresh.isHomebrewRefresh)
+        #expect(!upgrade.isHomebrewRefresh)
+
+        // It worked: its title alone, then the usual line, and no note.
+        var worked = RunLog(steps: [refresh, upgrade])
+        worked.apply(.started(0))
+        worked.apply(.finished(0, 0))
+        worked.apply(.started(1))
+        worked.apply(.finished(1, 0))
+        worked.apply(.done)
+        #expect(worked.lines.map(\.text) == ["Homebrew: refresh Homebrew and its taps",
+                                             "Finished Homebrew: refresh Homebrew and its taps.",
+                                             "Updating Homebrew: wget", "Finished Homebrew: wget.", "Done."])
+        #expect(!worked.lines.contains { $0.text == RunLog.homebrewRefreshFailedNote })
+
+        // It failed: the failed line, then a plain note that the updates still run. Nothing says "Skipped".
+        var failed = RunLog(steps: [refresh, upgrade])
+        failed.apply(.started(0))
+        failed.apply(.finished(0, 1))
+        failed.apply(.started(1))
+        failed.apply(.finished(1, 0))
+        failed.apply(.done)
+        #expect(failed.lines.map(\.text) == ["Homebrew: refresh Homebrew and its taps",
+                                             "Homebrew: refresh Homebrew and its taps failed (exit code 1).",
+                                             "The updates still run. Homebrew's message above says what it couldn't refresh.",
+                                             "Updating Homebrew: wget", "Finished Homebrew: wget.", "Done."])
+        #expect(RunLog.homebrewRefreshFailedNote
+                == "The updates still run. Homebrew's message above says what it couldn't refresh.")
+        #expect(failed.lines[1].isError)
+        #expect(!failed.lines[2].isError)
+        #expect(!failed.lines.contains { $0.text.hasPrefix("Skipped") })
+
+        // A failed Homebrew update that isn't the refresh gets no note.
+        var upgradeFailed = RunLog(steps: [refresh, upgrade])
+        upgradeFailed.apply(.started(0))
+        upgradeFailed.apply(.finished(0, 0))
+        upgradeFailed.apply(.started(1))
+        upgradeFailed.apply(.finished(1, 1))
+        #expect(!upgradeFailed.lines.contains { $0.text == RunLog.homebrewRefreshFailedNote })
+    }
 }

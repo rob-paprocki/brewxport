@@ -1705,6 +1705,43 @@ import BrewxPortRun
         #expect(model.updates.list.errors == ["Homebrew: brew outdated failed (exit 1): lockf: 200: already locked"])
     }
 
+    @Test func homebrewLockRetryWaitsForAChecksBrewUpdate() async {
+        let catalog = FakeCatalog()
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let model = BrewxPortAppModel(services: F.services(catalog: catalog, executor: executor))
+        catalog.refreshResult = true
+        let refresh = Gate()
+        catalog.refreshGate = refresh
+        let sleep = Gate()
+        model.listLockRetrySleep = { _ in await sleep.wait() }
+        _ = await F.source([F.package(.homebrew, .formula, "wget")], in: model)
+        model.perform(.install, on: [F.wget])
+        #expect(await waitUntil { model.run.isRunning })
+        // A check waits for the run's end.
+        let check = Task { await model.background.checkNow() }
+        #expect(await waitUntil { model.background.state == .checking })
+        // The run end's reload finds Homebrew's lock still held by its post-install, and the check's `brew update`
+        // starts once that reload has settled, while the retry waits its 2 seconds.
+        catalog.script(.outdated, .homebrew, FakeCatalog.Script(result: .failure(Self.homebrewLocked)))
+        executor.hang = false
+        executor.finish([.finished(0, 0), .done])
+        #expect(await waitUntil { refresh.waiting == 1 && sleep.waiting == 1 })
+        let reloads = model.listReloadCount
+        catalog.script(.outdated, .homebrew, packages: [])
+        sleep.release()
+        try? await Task.sleep(for: .milliseconds(50))
+        // The retry waits for `brew update` to end rather than reload into its lock.
+        #expect(model.listReloadCount == reloads)
+        refresh.release()
+        // Then the check's reload after the refresh, and the retry's; the check reads the last and finishes.
+        await check.value
+        #expect(await waitUntil { model.listReloadCount == reloads + 2 && !model.updates.list.loading })
+        #expect(catalog.refreshCalls == 1)
+        #expect(model.updates.list.errors.isEmpty)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(model.listReloadCount == reloads + 2)
+    }
+
     @Test func otherHomebrewErrorsAfterARunAreNotRetried() async {
         let sleeps = Sleeps()
         let catalog = FakeCatalog()
@@ -2147,7 +2184,9 @@ import BrewxPortRun
                 == .updateAvailable(installed: "1", latest: "2"))
         model.updateFromInspector()
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map(\.operation) == [.upgrade])
+        // Homebrew's refresh, then wget's update, from both.
+        #expect(executor.runs[0].steps.map(\.operation) == [.upgrade, .upgrade])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         #expect(executor.runs[0].steps.map(\.spec) == menuExecutor.runs[0].steps.map(\.spec))
     }
 
@@ -2358,7 +2397,9 @@ import BrewxPortRun
         #expect(model.canPerformPrimary)
         model.performPrimary()
         #expect(await waitUntil { executor.runs.count == 1 && !model.run.isRunning })
-        #expect(executor.runs[0].steps.map(\.operation) == [.upgrade])
+        // Homebrew's refresh, then wget's update.
+        #expect(executor.runs[0].steps.map(\.operation) == [.upgrade, .upgrade])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         #expect(Self.names(executor.runs[0].steps) == ["wget"])
 
         model.sidebar = .discover

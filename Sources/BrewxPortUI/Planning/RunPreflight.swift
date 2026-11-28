@@ -17,8 +17,9 @@ public enum RunPreflight {
             let (kept, droppedSteps) = split(steps, dropping: { RunRouting.route(for: $0) != .user })
             let dropped = droppedSteps.map(\.title)
             guard !dropped.isEmpty else { return (steps, []) }
-            return (kept, ["Skipped \(dropped.joined(separator: "; ")): they need an administrator account, and "
-                           + "this one isn't."])
+            return (withoutLoneHomebrewRefresh(kept),
+                    ["Skipped \(dropped.joined(separator: "; ")): they need an administrator account, and "
+                     + "this one isn't."])
         }
         guard helperState != .enabled else { return (steps, []) }
         let (kept, droppedSteps) = split(steps, dropping: usesHelper)
@@ -44,6 +45,16 @@ public enum RunPreflight {
             if previousDropped { dropped.append(step) } else { kept.append(step) }
         }
         return (kept, dropped)
+    }
+
+    /// `steps` without a Homebrew refresh that has no Homebrew step left after it (a standard account's run whose
+    /// Homebrew updates were all casks): it was there only for those updates, so it goes too, unnamed in the note.
+    static func withoutLoneHomebrewRefresh(_ steps: [RunStep]) -> [RunStep] {
+        steps.indices.compactMap { index in
+            let step = steps[index]
+            guard step.isHomebrewRefresh else { return step }
+            return steps[(index + 1)...].contains { $0.engine == .homebrew && !$0.isHomebrewRefresh } ? step : nil
+        }
     }
 
     /// True for the MacPorts steps and the setup steps, which both go through the helper.

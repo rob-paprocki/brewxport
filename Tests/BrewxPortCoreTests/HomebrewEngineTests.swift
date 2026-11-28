@@ -615,3 +615,111 @@ extension HomebrewEngineTests {
         #expect(result.allSatisfy { $0.fullName == nil })
     }
 }
+
+// MARK: brew update
+
+extension HomebrewEngineTests {
+    @Test func updateCommandIsBrewUpdateAsTheUser() throws {
+        let native = try HomebrewEngine(runner: FakeRunner([:]), executable: brew, arch: .arm64).updateCommand()
+        #expect(native.executable == brew)
+        #expect(native.arguments == ["update"])
+        #expect(native.needsRoot == false)
+        #expect(native.arch == nil)
+        #expect(native.launchCommand(host: .arm64).executable == brew)
+        #expect(native.launchCommand(host: .arm64).arguments == ["update"])
+
+        // Intel Homebrew in /usr/local runs under Rosetta, like every other Homebrew command.
+        let intel = try HomebrewEngine(runner: FakeRunner([:]), executable: intelBrew, arch: .arm64).updateCommand()
+        #expect(intel.executable == intelBrew)
+        #expect(intel.arguments == ["update"])
+        #expect(intel.needsRoot == false)
+        #expect(intel.arch == .x86_64)
+        let launch = intel.launchCommand(host: .arm64)
+        #expect(launch.executable == archTool)
+        #expect(launch.arguments == ["-x86_64", "/usr/local/bin/brew", "update"])
+        // On an Intel Mac it runs as it is.
+        let intelMac = try HomebrewEngine(runner: FakeRunner([:]), executable: intelBrew, arch: .x86_64)
+            .updateCommand()
+        #expect(intelMac.launchCommand(host: .x86_64).executable == intelBrew)
+        #expect(intelMac.launchCommand(host: .x86_64).arguments == ["update"])
+    }
+
+    @Test func updateCommandThrowsWithoutHomebrew() {
+        let missing = HomebrewEngine(runner: FakeRunner([:]), executable: nil, arch: .arm64)
+        #expect(throws: EngineError(engine: .homebrew, message: "Homebrew isn't installed")) {
+            _ = try missing.updateCommand()
+        }
+        // Through the protocol the planner asks.
+        let erased: any Engine = missing
+        let updating = erased as? any PackageDataUpdating
+        #expect(updating != nil)
+        #expect(throws: EngineError.self) { _ = try updating?.updateCommand() }
+    }
+
+    // MARK: updatePackageData (an update check's `brew update`)
+
+    @Test func updatePackageDataRunsBrewUpdateAsAQuery() async throws {
+        let native = FakeRunner([["update"]: ok("")])
+        try await HomebrewEngine(runner: native, executable: brew, arch: .arm64).updatePackageData()
+        #expect(native.calls == [["update"]])
+        #expect(native.executableCalls == [brew])
+        // Its own timeout, far longer than a query's: a self-update with migrations can take minutes.
+        #expect(native.optionsCalls.map(\.timeout) == [BrewxPortTimeouts.homebrewUpdate])
+        #expect(BrewxPortTimeouts.homebrewUpdate == .seconds(600))
+        // The base environment, like every other query: no environment of its own.
+        #expect(native.optionsCalls.first?.environment == nil)
+
+        // Intel Homebrew in /usr/local runs under Rosetta, as `updateCommand()` does.
+        let wrapped = ["-x86_64", "/usr/local/bin/brew", "update"]
+        let rosetta = FakeRunner([wrapped: ok("")])
+        try await HomebrewEngine(runner: rosetta, executable: intelBrew, arch: .arm64).updatePackageData()
+        #expect(rosetta.calls == [wrapped])
+        #expect(rosetta.executableCalls == [archTool])
+
+        // On an Intel Mac it runs as it is.
+        let intelMac = FakeRunner([["update"]: ok("")])
+        try await HomebrewEngine(runner: intelMac, executable: intelBrew, arch: .x86_64).updatePackageData()
+        #expect(intelMac.calls == [["update"]])
+        #expect(intelMac.executableCalls == [intelBrew])
+    }
+
+    @Test func updatePackageDataReturnsWhenBrewUpdateExitsNonZero() async throws {
+        // A second `brew update` while another holds Homebrew's lock exits 1, as does one that merged every tap but
+        // one: it ran, so the package data may have changed, and the check reads it again.
+        let runner = FakeRunner([["update"]: CommandResult(exitCode: 1, stdout: "", stderr: "")])
+        try await HomebrewEngine(runner: runner, executable: brew, arch: .arm64).updatePackageData()
+        #expect(runner.calls == [["update"]])
+    }
+
+    /// A runner whose every call ran and was then stopped, with `error`: the timeout, or output it couldn't read.
+    struct StoppedRunner: CommandRunning {
+        let error: CommandRunnerError
+        func run(_ executable: URL, _ arguments: [String], options: RunOptions) async throws -> CommandResult {
+            throw error
+        }
+        func stream(_ executable: URL, _ arguments: [String], options: RunOptions,
+                    onOutput: @escaping @Sendable (OutputEvent) -> Void) async throws -> Int32 { throw error }
+    }
+
+    @Test func updatePackageDataReturnsWhenStoppedPartWay() async throws {
+        // Homebrew may have changed things before it was stopped: no throw.
+        let timedOut = StoppedRunner(error: .timedOut(BrewxPortTimeouts.homebrewUpdate))
+        try await HomebrewEngine(runner: timedOut, executable: brew, arch: .arm64).updatePackageData()
+        let unreadable = StoppedRunner(error: .readFailed("Bad file descriptor"))
+        try await HomebrewEngine(runner: unreadable, executable: brew, arch: .arm64).updatePackageData()
+    }
+
+    @Test func updatePackageDataThrowsWhenItCouldntStart() async {
+        let runner = FakeRunner([:])
+        let missing = HomebrewEngine(runner: runner, executable: nil, arch: .arm64)
+        await #expect(throws: EngineError(engine: .homebrew, message: "Homebrew isn't installed")) {
+            try await missing.updatePackageData()
+        }
+        #expect(runner.calls.isEmpty)
+        // The runner couldn't launch it.
+        let unlaunchable = HomebrewEngine(runner: ThrowingRunner(), executable: brew, arch: .arm64)
+        await #expect(throws: CommandRunnerError.launchFailed("Bad CPU type in executable")) {
+            try await unlaunchable.updatePackageData()
+        }
+    }
+}

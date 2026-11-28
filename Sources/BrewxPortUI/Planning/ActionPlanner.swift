@@ -45,7 +45,8 @@ public struct ActionPlan: Sendable, Equatable {
 /// reported in `problems` and left out; the other steps still run.
 ///
 /// MacPorts' upgrades start with a refresh of its port catalogue (`port -N selfupdate`), which they wait on: when the
-/// refresh fails, they're skipped and every other engine's steps still run.
+/// refresh fails, they're skipped and every other engine's steps still run. Homebrew's upgrades start with
+/// `brew update`, which nothing waits on: when it fails, they still run.
 public enum ActionPlanner {
     private struct Item {
         let operation: PackageOperation
@@ -160,6 +161,8 @@ public enum ActionPlanner {
                 }
                 if refreshesFirst, !planned.isEmpty {
                     planned = withCatalogueRefresh(planned, engine: engine, problems: &problems)
+                } else if operation == .upgrade, engine.id == .homebrew, !planned.isEmpty {
+                    planned = withHomebrewRefresh(planned, engine: engine, notes: &notes)
                 }
                 steps += planned
             }
@@ -193,6 +196,24 @@ public enum ActionPlanner {
         }
         problems += upgrades.map { "\($0.title): left out, because \(reason)" }
         return []
+    }
+
+    /// Homebrew's `upgrades` get its refresh (`brew update`) in front, so they work from the newest Homebrew, taps and
+    /// package data. Nothing waits on it. When it can't be built, the updates run without it and `notes` says so; an
+    /// engine that has no refresh (a test's stand-in) runs them without it.
+    private static func withHomebrewRefresh(_ upgrades: [RunStep], engine: any Engine,
+                                            notes: inout [String]) -> [RunStep] {
+        guard let updating = engine as? any PackageDataUpdating else { return upgrades }
+        let reason: String
+        do {
+            return [RunStep.homebrewRefresh(try updating.updateCommand())] + upgrades
+        } catch let error as EngineError {
+            reason = error.message
+        } catch {
+            reason = "\(error)"
+        }
+        notes.append("Homebrew can't refresh first (\(reason)). Its updates still run.")
+        return upgrades
     }
 
     /// Requests with default options share one step, or steps of at most `limit` (the engine's

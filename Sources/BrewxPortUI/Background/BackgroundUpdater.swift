@@ -3,8 +3,9 @@ import Observation
 import BrewxPortCore
 import BrewxPortRun
 
-/// Background update checks and automatic updates. A check is the Updates page's own refresh, run without the
-/// window: on the schedule (`scheduleFromSettings()`), or now (`checkNow()`). After it:
+/// Background update checks and automatic updates. A check is Homebrew's `brew update` (the catalog's
+/// `updatePackageData()`, so an update that's only in a third-party tap shows), then the Updates page's own refresh,
+/// all without the window: on the schedule (`scheduleFromSettings()`), or now (`checkNow()`). After it:
 ///
 /// - Notify me: one notification when the check found a version it hasn't told the person about (`NotifyLedger`).
 /// - Update what doesn't need a password: those rows run at once as a background run; the rest are notified.
@@ -19,9 +20,13 @@ import BrewxPortRun
 /// attention" notification instead. Nor is a Homebrew runtime update that would break language tools
 /// (`UpdatesModel.runtimeHolds`): with automatic updates on, each new version of one gets a notice of its own ("Ruby
 /// 4.1 is ready") instead of counting as available. Nor, automatically, an update that `brew upgrade` would bring
-/// such a runtime along with (`UpdatesModel.runtimesBroughtAlong`); those are in the "need your attention" notice. A check never runs during a run, and an automatic run never
-/// starts during one: the check waits for the run to end and reads the lists its end reloaded. After an automatic
-/// run, one notification says what was updated and what wasn't.
+/// such a runtime along with (`UpdatesModel.runtimesBroughtAlong`); those are in the "need your attention" notice.
+/// A check never runs during a run, and an automatic run never starts during one: the check waits for the run to end
+/// and reads the lists its end reloaded. Its `brew update` waits the same way, and for a list load that's going, so
+/// the two don't contend for Homebrew's locks; while it goes, no run starts (it counts as busy) and Updates shows it
+/// as checking. It also waits while the person is exporting or has a sheet or alert up (`personBusy`), since busy
+/// would turn away that sheet's or alert's confirm, or stop the export. After an automatic run, one notification says
+/// what was updated and what wasn't.
 ///
 /// On low battery or in Low Power Mode, scheduled checks and every automatic update (the password sheet included)
 /// wait until power is back; Check Now still checks and notifies. Automatic updates also wait while the person is
@@ -152,6 +157,9 @@ import BrewxPortRun
     /// only notify: nothing runs by itself and no sheet comes back.
     @ObservationIgnored private var heldAfterCancel = false
     @ObservationIgnored private var runEndWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Checks waiting for the person to finish before their `brew update` (`personFree()`): resumed with true once
+    /// the person is free, or with false by `stop()`.
+    @ObservationIgnored private var personWaiters: [CheckedContinuation<Bool, Never>] = []
 
     /// Counts checks; an automatic run remembers the count it started under.
     @ObservationIgnored private var checksStarted = 0
@@ -298,9 +306,10 @@ import BrewxPortRun
 
     // MARK: Check
 
-    /// Checks now, whatever the battery says (the person asked). Returns once the check is done, after the run
-    /// that's going when there is one; at once when another check is already going (it covers this one). Its
-    /// automatic updates still wait for power, and after a cancel it only notifies.
+    /// Checks now, whatever the battery says (the person asked): `brew update`, then the lists, like every check.
+    /// Returns once the check is done, after the run that's going when there is one and after the person's export,
+    /// sheet or alert (`check(_:reload:)` says why); at once when another check is already going (it covers this one).
+    /// Its automatic updates still wait for power, and after a cancel it only notifies.
     ///
     /// In demo mode the fixtures' inventory is put back first (not during a run, which is still changing it), so
     /// the check finds the fixture updates again after a demo run updated them.
@@ -326,7 +335,18 @@ import BrewxPortRun
 
     private var onLowPower: Bool { services.conditions.batteryLow || services.conditions.lowPowerMode }
 
-    /// `reload`: false when the lists are loading already for it (at launch), so the check reads that load.
+    /// One check: Homebrew's `brew update` (the catalog's `updatePackageData()`), then a reload of the lists, read
+    /// once it's done. The refresh runs once per check, never during a run, while one is being prepared or while the
+    /// lists load, and no run starts while it goes (`BrewxPortAppModel.refreshingPackageData` counts as busy). Nor
+    /// while the person is exporting or has a sheet or alert up (`personBusy`): busy would turn away that sheet's or
+    /// alert's confirm (the update the runtime warning asks about, an uninstall, a move) and stop the export, and
+    /// before checks refreshed, busy never went true while any of those were up. When it ran (whatever its exit
+    /// code), the lists loaded before it are out of date, so the check reads a load started after it. When it
+    /// couldn't start (no Homebrew, or demo mode), the check reads the lists as it would have without it. When the
+    /// updater stops while the check waits for the person, the check ends.
+    ///
+    /// `reload`: false when the lists are loading already for it (at launch), so the check reads that load, or, when
+    /// the refresh finished, a reload after it.
     private func check(_ kind: CheckKind, reload: Bool = true) async {
         guard model != nil else { return }
         if kind != .now, onLowPower {
@@ -351,11 +371,31 @@ import BrewxPortRun
         // Never during a run: its end reloads the lists, and the check reads that reload. The model is read again
         // after every wait, and the check stops once it's gone.
         var reloadStarted = !reload
+        var refreshed = false
         while true {
             guard let runBefore = model?.run.isRunning else { return }
             if runBefore {
                 await nextRunEnd()
                 reloadStarted = true
+                continue
+            }
+            if !refreshed {
+                // Not while the person is exporting or has a sheet or alert up: the flag makes the model busy, which
+                // would turn away that sheet's or alert's confirm, or stop the export. Not while the lists load
+                // either (the launch's, a run end's, the person's Refresh), so `brew update` and the lists' `brew`
+                // commands don't contend for Homebrew's locks (a list that loses says "already locked"); nor while a
+                // run is being prepared (a nanobrew cask lookup), since it starts right after.
+                guard await personFree() else { return }
+                guard let updates = model?.updates, let installed = model?.installed.list else { return }
+                await updates.reloaded()
+                await installed.settled()
+                await model?.prepared()
+                // Whatever started during those waits is waited for first; each has its own wait in this loop, so it
+                // never goes round without one. From here to the flag being set there's no wait: nothing slips in.
+                guard let idle = model.map({ !$0.run.isRunning && !$0.preparing }) else { return }
+                if !idle || personBusy || updates.list.loading || installed.loading { continue }
+                refreshed = true
+                if await refreshPackageData() { reloadStarted = false }
                 continue
             }
             if !reloadStarted { model?.refreshLists() }
@@ -381,6 +421,16 @@ import BrewxPortRun
         act()
     }
 
+    /// The check's `brew update` (the catalog's `updatePackageData()`), with the model's `refreshingPackageData` set
+    /// while it goes, so no run starts meanwhile and Updates shows it as checking. True when it ran. The model isn't
+    /// held across it: when it goes away meanwhile, the flag goes with it, and `stop()` clears it too.
+    private func refreshPackageData() async -> Bool {
+        model?.refreshingPackageData = true
+        let ran = await services.catalog.updatePackageData()
+        model?.refreshingPackageData = false
+        return ran
+    }
+
     private func nextRunEnd() async {
         await withCheckedContinuation { runEndWaiters.append($0) }
     }
@@ -391,12 +441,44 @@ import BrewxPortRun
         for waiter in waiters { waiter.resume() }
     }
 
+    /// Returns true once the person isn't busy (`personBusy`), at once when they aren't (or the model is gone); false
+    /// when the updater stops first, so the check ends rather than wait on a model that may never change again.
+    private func personFree() async -> Bool {
+        guard personBusy else { return true }
+        return await withCheckedContinuation { continuation in
+            personWaiters.append(continuation)
+            // One tracking chain serves every waiter; a chain left from before a stop ends at its next change.
+            if personWaiters.count == 1 { followPerson() }
+        }
+    }
+
+    /// Follows `personBusy` while a check waits for the person, and lets the waiting checks go on once it's over.
+    private func followPerson() {
+        guard !personWaiters.isEmpty else { return }
+        let busy = withObservationTracking { personBusy } onChange: { [weak self] in
+            // Called before the change lands: read it again once it has.
+            Task { @MainActor in self?.followPerson() }
+        }
+        guard !busy else { return }
+        resumePersonWaiters(free: true)
+    }
+
+    /// The list is emptied before anyone is resumed, so no waiter is resumed twice.
+    private func resumePersonWaiters(free: Bool) {
+        let waiters = personWaiters
+        personWaiters = []
+        for waiter in waiters { waiter.resume(returning: free) }
+    }
+
     // MARK: The model going away
 
     /// The model has gone away (its `UpdaterStopper` calls this): nothing of the updater's runs on without it. The
     /// schedule stops, the polls and waits end, and a check waiting for a run's end goes on, finds the model gone and
-    /// returns, so no task keeps the updater (or a check) waiting forever.
+    /// returns, so no task keeps the updater (or a check) waiting forever. A check waiting for the person to finish
+    /// returns too, since a model that's gone never tells it they have. A model still there is no longer kept busy by
+    /// a check's `brew update` (`refreshingPackageData`).
     func stop() {
+        model?.refreshingPackageData = false
         services.scheduler.cancel()
         nextCheck = nil
         deferredCheck = false
@@ -408,6 +490,7 @@ import BrewxPortRun
         promptWatch?.cancel()
         promptWatch = nil
         resumeRunEndWaiters()
+        resumePersonWaiters(free: false)
     }
 
     /// What the check's result leads to, by mode. Only rows an automatic update may take (`automaticRequests()`: Update
@@ -475,7 +558,8 @@ import BrewxPortRun
     }
 
     /// The person is in the middle of something an automatic run would stop (an export being read: it gives up when
-    /// a run starts) or that no run starts under (a sheet or panel, `modalUp`).
+    /// a run starts) or that no run starts under (a sheet or panel, `modalUp`). A check's `brew update` waits for it
+    /// too (`personFree()`): it makes the model busy, which stops the export and turns the sheet's confirm away.
     private var personBusy: Bool { model.map { $0.exporting || $0.modalUp } ?? false }
 
     /// Follows `personBusy` while automatic updates wait for it, and runs a check for them once it's over. A newer

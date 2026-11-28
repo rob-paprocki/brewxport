@@ -9,7 +9,12 @@ import BrewxPortCore
     static func app(catalog: FakeCatalog = FakeCatalog(engines: PreviewFixtures.allPresent),
                     executor: FakeRunExecutor = FakeRunExecutor(),
                     helper: FakeHelperManager? = FakeHelperManager()) -> BrewxPortAppModel {
-        BrewxPortAppModel(services: AppFixtures.services(catalog: catalog, executor: executor, helper: helper))
+        let model = BrewxPortAppModel(services: AppFixtures.services(catalog: catalog, executor: executor,
+                                                                     helper: helper))
+        // There's no window here (`mainWindowShowing` stays false), so an export would be set aside for want of one
+        // to show its sheet or panel on. The app's opener puts the window up; this one stands in for it.
+        model.openMainWindow = {}
+        return model
     }
 
     static func data(_ entries: [BundleEntry]) throws -> Data {

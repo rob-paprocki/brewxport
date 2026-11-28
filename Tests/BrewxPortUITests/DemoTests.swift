@@ -560,6 +560,55 @@ private final class PauseCount: @unchecked Sendable {
         #expect(!after.packages.contains { $0.id == Self.figlet })
     }
 
+    /// Demo mode's Homebrew forwards the real engine's refresh, so a demo Homebrew update run shows `brew update` first,
+    /// as a real run would, and only the package's own step takes it off Outdated.
+    @Test func demoHomebrewUpgradeKeepsRefreshStep() async throws {
+        let services = try Self.services()
+        let executor = try #require(services.executor)
+        let before = await Self.merged(services, .outdated)
+        let ada = try #require(before.packages.first { $0.id == Self.adaURL })
+        let plan = ActionPlanner.make([ActionRequest(operation: .upgrade, package: ada)], engines: services.engines,
+                                      order: PackageCatalog.defaultOrder(for: services.host))
+        #expect(plan.problems.isEmpty)
+        #expect(plan.notes.isEmpty)
+        #expect(plan.steps.map(\.spec.arguments) == [["update"], ["upgrade", "ada-url"]])
+        #expect(plan.steps[0].isHomebrewRefresh)
+        #expect(plan.steps[0].title == "Homebrew: refresh Homebrew and its taps")
+        #expect(plan.steps.map(RunRouting.route(for:)) == [.user, .user])
+
+        let events = await Self.collect(executor.run(plan.steps, reason: plan.reason))
+        let note = "(demo mode: nothing was changed on this Mac)"
+        #expect(events == [
+            .started(0), .output(0, .stdout("Simulated: brew update")), .output(0, .stdout(note)), .finished(0, 0),
+            .started(1), .output(1, .stdout("Simulated: brew upgrade ada-url")), .output(1, .stdout(note)),
+            .finished(1, 0),
+            .done,
+        ])
+        let after = await Self.merged(services, .outdated)
+        #expect(!after.packages.contains { $0.id == Self.adaURL })
+        #expect(after.packages.count == before.packages.count - 1)
+    }
+
+    /// An update check's refresh does nothing in demo mode: the wrapped engine is never asked (a real Homebrew on a
+    /// recording runner here), and the catalog answers false, so a demo check reads the fixtures with no extra reload.
+    @Test func demoRefreshesNothingBeforeACheck() async throws {
+        let runner = UIFakeRunner([["update"]: CommandResult(exitCode: 0, stdout: "", stderr: "")])
+        let real = HomebrewEngine(runner: runner, executable: URL(fileURLWithPath: "/opt/homebrew/bin/brew"),
+                                  arch: .arm64)
+        let demo = DemoEngine(wrapping: real, runner: FixtureRunner(fixtures: UIFixtures.directory, host: .arm64),
+                              inventory: DemoInventory(installed: [:], outdated: [EngineID: [Package]]()), host: .arm64)
+        await #expect(throws: EngineError(engine: .homebrew,
+                                          message: "Demo mode doesn't refresh Homebrew's package data")) {
+            try await demo.updatePackageData()
+        }
+        #expect(runner.calls.isEmpty)
+        // The demo's own catalog, through the seam a check calls.
+        #expect(await PackageCatalog(engines: [demo], arch: .arm64).updatePackageData() == false)
+        #expect(runner.calls.isEmpty)
+        let services = try Self.services()
+        #expect(await services.catalog.updatePackageData() == false)
+    }
+
     /// npm upgrades by installing `name@latest`; the demo still knows which package that is.
     @Test func demoNpmUpgradeInstallsTheLatestTag() async throws {
         let services = try Self.services()

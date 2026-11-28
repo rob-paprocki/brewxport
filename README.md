@@ -109,6 +109,8 @@ These three pages group packages by package manager. Each section shows how many
 
 When Homebrew updates a package, it also updates the out-of-date packages that depend on it, including ones you've ignored or skipped here. Homebrew does that so they keep working.
 
+Every Homebrew update run starts with `brew update`, which brings Homebrew and its taps up to date. It may update Homebrew itself, as `brew upgrade` does in Terminal. If that step fails, for example because a tap can't be reached, the updates still run and the run log shows what Homebrew couldn't refresh. Updates checks again after the run, so what you updated drops off and anything new the refresh found appears.
+
 ## Menu bar and background updates
 
 BrewxPort stays in the menu bar when you close its window, and checks for updates every 12 hours. The icon shows how many updates are waiting. Its menu lists them by package manager, with an Update button for each one, Update All…, Check Now, Refresh MacPorts… and Settings…. A … means the step asks for your password.
@@ -133,6 +135,8 @@ Automatic updates leave out a package when updating it would also update one you
 If you cancel the password sheet or stop an automatic run, nothing updates by itself until the next scheduled check, password-free updates included. Check Now still checks and notifies. A failed update is tried again at the next check. Scheduled checks and automatic updates wait while the Mac is on battery below 20% or in Low Power Mode. If a check came due while BrewxPort wasn't running, it checks soon after you open it.
 
 MacPorts only learns about new versions when its catalogue is refreshed, and that needs your password. Every MacPorts update run refreshes it first with `port selfupdate`, which may update MacPorts itself. If that step fails, the upgrades are skipped and the run log says why. Until a refresh happens, checks show only what MacPorts already knows about. Refresh MacPorts… does just the refresh, from the menu bar menu or the Updates page.
+
+Each check, scheduled or Check Now, runs `brew update` before it looks for updates, so new versions from third-party taps count too. That can update Homebrew itself in any mode, Notify me included; to stop it, set Check for updates to Never. While it runs, Updates says it's checking and Update stays off, and a check waits while you have a sheet open or an export going.
 
 To turn all of this off, set Settings > Check for updates to Never. BrewxPort then quits when you close its window, as before. With checks on, Quit BrewxPort (stops update checks) really quits.
 

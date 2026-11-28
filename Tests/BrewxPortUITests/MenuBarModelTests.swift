@@ -315,13 +315,14 @@ import BrewxPortRun
     }
 
     @Test func runningShowsProgressItem() async {
-        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        // Homebrew's refresh (step 0) has finished; its updates (step 1) are running.
+        let executor = FakeRunExecutor(events: [.started(0), .finished(0, 0), .started(1)], hang: true)
         let h = await harness([wget, jq, ada], executor: executor)
         h.model.menuUpdate(engine: .homebrew)
-        #expect(await waitUntil { h.model.run.steps.first?.state == .running })
+        #expect(await waitUntil { h.model.run.steps.count == 2 && h.model.run.steps[1].state == .running })
         // The updates give way to the step that's running and Show (which opens the window, with the run panel).
         #expect(h.items == [.text("Updating… Homebrew: jq, wget"), .button("Show", .openWindow)] + Self.tail())
-        executor.finish([.finished(0, 0), .done])
+        executor.finish([.finished(1, 0), .done])
         #expect(await waitUntil { !h.model.run.isRunning })
         #expect(h.items.first == .text("3 updates"))
 

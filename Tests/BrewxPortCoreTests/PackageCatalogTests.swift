@@ -357,6 +357,74 @@ extension PackageCatalogTests {
     }
 }
 
+// MARK: updatePackageData (an update check's `brew update`)
+
+extension PackageCatalogTests {
+    private static let brew = URL(fileURLWithPath: "/opt/homebrew/bin/brew")
+
+    private static func homebrew(_ runner: FakeRunner, executable: URL? = brew) -> HomebrewEngine {
+        HomebrewEngine(runner: runner, executable: executable, arch: .arm64)
+    }
+
+    private static func exited(_ code: Int32, stderr: String = "") -> CommandResult {
+        CommandResult(exitCode: code, stdout: "", stderr: stderr)
+    }
+
+    @Test func catalogUpdatePackageDataTrueWhenHomebrewsRefreshFinishes() async {
+        let runner = FakeRunner([["update"]: Self.exited(0)])
+        let catalog = PackageCatalog(engines: [Self.homebrew(runner)], arch: .arm64)
+        #expect(await catalog.updatePackageData())
+        #expect(runner.calls == [["update"]])
+    }
+
+    @Test func catalogUpdatePackageDataTrueWhenHomebrewsRefreshExitsNonZero() async {
+        // It ran (another `brew update` had the lock, or one tap wouldn't merge): the check reads the lists again.
+        let runner = FakeRunner([["update"]: Self.exited(1)])
+        let catalog = PackageCatalog(engines: [Self.homebrew(runner)], arch: .arm64)
+        #expect(await catalog.updatePackageData())
+        #expect(runner.calls == [["update"]])
+    }
+
+    @Test func catalogUpdatePackageDataFalseWhenHomebrewsRefreshCouldntStart() async {
+        // Homebrew isn't installed: it throws before running anything.
+        let runner = FakeRunner([:])
+        let missing = PackageCatalog(engines: [Self.homebrew(runner, executable: nil)], arch: .arm64)
+        #expect(await missing.updatePackageData() == false)
+        #expect(runner.calls.isEmpty)
+        // The runner couldn't launch it.
+        let unlaunchable = HomebrewEngine(runner: ThrowingRunner(), executable: Self.brew, arch: .arm64)
+        #expect(await PackageCatalog(engines: [unlaunchable], arch: .arm64).updatePackageData() == false)
+        // One that ran is enough, whatever the others did.
+        let fine = FakeRunner([["update"]: Self.exited(0)])
+        let mixed = PackageCatalog(engines: [Self.homebrew(FakeRunner([:]), executable: nil), Self.homebrew(fine)],
+                                   arch: .arm64)
+        #expect(await mixed.updatePackageData())
+        #expect(fine.calls == [["update"]])
+    }
+
+    @Test func catalogUpdatePackageDataFalseWithoutAnEngineThatHasIt() async {
+        let others = PackageCatalog(engines: [StubEngine(id: .macports), StubEngine(id: .nanobrew)], arch: .arm64)
+        #expect(await others.updatePackageData() == false)
+        let none = PackageCatalog(engines: [], arch: .arm64)
+        #expect(await none.updatePackageData() == false)
+    }
+
+    @Test func catalogUpdatePackageDataNeverAsksOtherEngines() async {
+        let detects = Counter()
+        let others = [EngineID.nanobrew, .macports, .mas, .npm].map { id in
+            StubEngine(id: id, onDetect: { detects.add() })
+        }
+        let runner = FakeRunner([["update"]: Self.exited(0)])
+        let engines: [any Engine] = others + [Self.homebrew(runner)]
+        let catalog = PackageCatalog(engines: engines, arch: .arm64)
+        #expect(await catalog.updatePackageData())
+        #expect(runner.calls == [["update"]])
+        // Not detected, not queried: nothing at all.
+        #expect(detects.value == 0)
+        #expect(others.allSatisfy { $0.calls.isEmpty })
+    }
+}
+
 /// Counts calls from a `@Sendable` closure.
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()

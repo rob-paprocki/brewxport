@@ -246,6 +246,19 @@ public protocol CatalogRefreshing: Sendable {
     func selfupdateCommand() throws -> CommandSpec
 }
 
+/// An engine that brings its own package data up to date with a command (Homebrew's `brew update`): before its
+/// updates run, and before an update check reads what's outdated. Demo mode's wrapper forwards the command, so a demo
+/// run shows the step, but never runs the refresh itself.
+public protocol PackageDataUpdating: Sendable {
+    /// The command that brings the package data up to date. Throws `EngineError` when it can't be built.
+    func updateCommand() throws -> CommandSpec
+    /// Runs that command now, as the user, and returns once it has ended, whatever its exit code, and also when it was
+    /// stopped part way (it ran out of time, or its output couldn't be read): the package data may have changed
+    /// either way. Throws only when it couldn't start (`EngineError` when it can't be built, or the runner's error
+    /// when it couldn't be launched).
+    func updatePackageData() async throws
+}
+
 /// An engine that can name the installed packages that directly depend on one package (Homebrew, MacPorts, nanobrew).
 /// Direct dependents only, named as the engine lists them; callers walk further themselves. Throws when the engine
 /// can't answer, so a caller never mistakes "couldn't ask" for "nobody depends on it". Demo mode's wrapper forwards it.

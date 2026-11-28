@@ -75,15 +75,16 @@ enum PlanFixtures {
         #expect(plan.problems.isEmpty)
         #expect(Self.shapes(plan) == [
             ["nanobrew", "formula", F.nbPath, "upgrade", "ripgrep"],
+            ["homebrew", "formula", F.brewPath, "update"],
             ["homebrew", "formula", F.brewPath, "upgrade", "wget", "jq"],
             ["homebrew", "cask", F.brewPath, "upgrade", "--cask", "blackhole-2ch"],
             ["macports", "port", F.portPath, "-N", "selfupdate"],
             ["macports", "port", F.portPath, "-N", "upgrade", "curl"],
             ["mas", "app", F.masPath, "upgrade", "497799835"],
         ])
-        #expect(plan.steps.map(RunRouting.route(for:)) == [.user, .user, .userWithAskpass, .helper, .helper,
+        #expect(plan.steps.map(RunRouting.route(for:)) == [.user, .user, .user, .userWithAskpass, .helper, .helper,
                                                            .sudoAskpass])
-        #expect(plan.steps[2].title == "Homebrew casks: blackhole-2ch")
+        #expect(plan.steps[3].title == "Homebrew casks: blackhole-2ch")
         #expect(plan.steps.allSatisfy { $0.operation == .upgrade })
     }
 
@@ -128,12 +129,14 @@ enum PlanFixtures {
             ["nanobrew", "formula", F.nbPath, "install", "fd"],
             ["macports", "port", F.portPath, "-N", "install", "figlet"],
             ["nanobrew", "formula", F.nbPath, "upgrade", "ripgrep"],
+            ["homebrew", "formula", F.brewPath, "update"],
             ["homebrew", "formula", F.brewPath, "upgrade", "jq"],
         ])
-        #expect(plan.steps.map(\.operation) == [.remove, .remove, .remove, .install, .install, .upgrade, .upgrade])
+        #expect(plan.steps.map(\.operation) == [.remove, .remove, .remove, .install, .install, .upgrade, .upgrade,
+                                                .upgrade])
         #expect(plan.steps.map(\.title) == [
             "nanobrew: bat", "Homebrew: wget", "Homebrew casks: zoom", "nanobrew: fd", "MacPorts: figlet",
-            "nanobrew: ripgrep", "Homebrew: jq",
+            "nanobrew: ripgrep", "Homebrew: refresh Homebrew and its taps", "Homebrew: jq",
         ])
     }
 
@@ -270,21 +273,25 @@ enum PlanFixtures {
         let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
         #expect(plan.problems.isEmpty)
         #expect(Self.shapes(plan) == [
+            ["homebrew", "formula", F.brewPath, "update"],
             ["homebrew", "formula", F.brewPath, "upgrade", "wget"],
             ["macports", "port", F.portPath, "-N", "selfupdate"],
             ["macports", "port", F.portPath, "-N", "upgrade", "curl", "figlet"],
             ["macports", "port", F.portPath, "-N", "upgrade", "-s", "bzip2"],
         ])
-        let refresh = plan.steps[1]
+        let refresh = plan.steps[2]
         #expect(refresh.title == "MacPorts: refresh the port catalogue")
         #expect(refresh.operation == .upgrade)
         #expect(RunRouting.route(for: refresh) == .helper)
         #expect(refresh.gateGroup == "macports-selfupdate")
         #expect(!refresh.requiresAllEarlier)
-        // Every MacPorts upgrade waits on the refresh's group; Homebrew's step waits on nothing.
-        #expect(plan.steps[2...].allSatisfy { $0.requiresAllEarlier && $0.gateGroup == "macports-selfupdate" })
-        #expect(plan.steps[0].gateGroup == nil)
+        // Every MacPorts upgrade waits on the refresh's group; Homebrew's steps wait on nothing. Homebrew's own
+        // refresh is in its own group, which nothing waits on.
+        #expect(plan.steps[3...].allSatisfy { $0.requiresAllEarlier && $0.gateGroup == "macports-selfupdate" })
+        #expect(plan.steps[0].gateGroup == "homebrew-update")
         #expect(!plan.steps[0].requiresAllEarlier)
+        #expect(plan.steps[1].gateGroup == nil)
+        #expect(!plan.steps[1].requiresAllEarlier)
         #expect(plan.reason == "BrewxPort needs an administrator password to update these packages.")
     }
 
@@ -299,9 +306,11 @@ enum PlanFixtures {
         ]
         let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
         #expect(plan.problems.isEmpty)
-        #expect(plan.steps.count == 6)
+        #expect(plan.steps.count == 7)
         #expect(!plan.steps.contains { $0.spec.arguments.contains("selfupdate") })
-        #expect(plan.steps.allSatisfy { $0.gateGroup == nil && !$0.requiresAllEarlier })
+        // Nothing waits on anything; the only group is the one marking Homebrew's refresh, before its upgrades.
+        #expect(plan.steps.allSatisfy { !$0.requiresAllEarlier })
+        #expect(plan.steps.map(\.gateGroup) == [nil, nil, nil, "homebrew-update", nil, nil, nil])
 
         // A MacPorts upgrade that can't be planned leaves no refresh behind it.
         let variants = F.request(.upgrade, .macports, .port, "curl", options: InstallOptions(variants: ["+universal"]))
@@ -315,8 +324,154 @@ enum PlanFixtures {
         let engines: [any Engine] = [F.engines[0], MoveFakeEngine(wrapping: F.engines[2])]
         let requests = [F.request(.upgrade, .macports, .port, "curl"), F.request(.upgrade, .homebrew, .formula, "wget")]
         let plan = ActionPlanner.make(requests, engines: engines, order: F.order)
-        #expect(Self.shapes(plan) == [["homebrew", "formula", F.brewPath, "upgrade", "wget"]])
+        #expect(Self.shapes(plan) == [["homebrew", "formula", F.brewPath, "update"],
+                                      ["homebrew", "formula", F.brewPath, "upgrade", "wget"]])
         #expect(plan.problems == ["MacPorts: curl: left out, because MacPorts can't refresh its port catalogue here."])
+    }
+
+    // MARK: Homebrew refresh
+
+    /// Homebrew whose refresh can't be built. Only a stand-in gets here: the real engine's updates fail first.
+    final class UnrefreshableHomebrew: MoveFakeEngine, PackageDataUpdating, @unchecked Sendable {
+        func updateCommand() throws -> CommandSpec {
+            throw EngineError(engine: .homebrew, message: "brew update can't run here")
+        }
+        func updatePackageData() async throws {
+            throw EngineError(engine: .homebrew, message: "brew update can't run here")
+        }
+    }
+
+    @Test func homebrewUpgradeStartsWithOneRefreshThatNothingWaitsOn() {
+        let requests = [F.request(.upgrade, .homebrew, .formula, "wget"),
+                        F.request(.upgrade, .homebrew, .cask, "blackhole-2ch")]
+        let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
+        #expect(plan.problems.isEmpty)
+        #expect(plan.notes.isEmpty)
+        #expect(Self.shapes(plan) == [
+            ["homebrew", "formula", F.brewPath, "update"],
+            ["homebrew", "formula", F.brewPath, "upgrade", "wget"],
+            ["homebrew", "cask", F.brewPath, "upgrade", "--cask", "blackhole-2ch"],
+        ])
+        let refresh = plan.steps[0]
+        #expect(refresh.title == "Homebrew: refresh Homebrew and its taps")
+        #expect(refresh.operation == .upgrade)
+        #expect(RunRouting.route(for: refresh) == .user)
+        #expect(refresh.gateGroup == "homebrew-update")
+        #expect(refresh.gateGroup == RunStep.homebrewRefreshGroup)
+        #expect(refresh.refs.isEmpty)
+        #expect(!refresh.requiresAllEarlier)
+        #expect(refresh.isHomebrewRefresh)
+        #expect(plan.steps.filter(\.isHomebrewRefresh).count == 1)
+        // The updates wait on nothing, the refresh included: none of RunSession's three ways to skip a step is set.
+        #expect(plan.steps[1...].allSatisfy { !$0.requiresAllEarlier && $0.gateGroup == nil })
+        #expect(plan.steps.allSatisfy { !$0.dependsOnPrevious && !$0.requiresAllEarlier && !$0.requiresPassedCheck })
+        #expect(plan.steps[1...].allSatisfy { !$0.isHomebrewRefresh })
+    }
+
+    @Test func severalHomebrewUpgradeStepsShareOneRefresh() {
+        // A request with options of its own gets its own step; the casks get theirs. One refresh goes before them all.
+        let requests = [F.request(.upgrade, .homebrew, .formula, "wget"),
+                        F.request(.upgrade, .homebrew, .cask, "firefox"),
+                        F.request(.upgrade, .homebrew, .formula, "fd", options: InstallOptions(extraArgs: ["--force"])),
+                        F.request(.upgrade, .homebrew, .formula, "jq"),
+                        F.request(.upgrade, .homebrew, .cask, "zoom")]
+        let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
+        #expect(plan.problems.isEmpty)
+        #expect(plan.notes.isEmpty)
+        #expect(plan.steps.map(\.spec.arguments) == [["update"], ["upgrade", "wget", "jq"],
+                                                     ["upgrade", "--force", "fd"],
+                                                     ["upgrade", "--cask", "firefox", "zoom"]])
+        #expect(plan.steps.map(\.isHomebrewRefresh) == [true, false, false, false])
+    }
+
+    @Test func homebrewInstallsAndRemovalsGetNoRefresh() {
+        let requests = [F.request(.install, .homebrew, .tap, "felixkratz/formulae"),
+                        F.request(.install, .homebrew, .formula, "fd"),
+                        F.request(.install, .homebrew, .cask, "iterm2"),
+                        F.request(.remove, .homebrew, .formula, "wget"),
+                        F.request(.remove, .homebrew, .cask, "zoom")]
+        let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
+        #expect(plan.problems.isEmpty)
+        #expect(plan.notes.isEmpty)
+        #expect(plan.steps.map(\.spec.arguments) == [["uninstall", "--formula", "wget"],
+                                                     ["uninstall", "--cask", "zoom"],
+                                                     ["tap", "felixkratz/formulae"], ["install", "--formula", "fd"],
+                                                     ["install", "--cask", "iterm2"]])
+        #expect(!plan.steps.contains { $0.isHomebrewRefresh || $0.gateGroup == RunStep.homebrewRefreshGroup })
+    }
+
+    @Test func homebrewRefreshSitsRightBeforeItsFirstUpgrade() {
+        // After every install (Homebrew's too) and after nanobrew's upgrades, which come first on Apple silicon.
+        let requests = [F.request(.upgrade, .homebrew, .formula, "wget"),
+                        F.request(.install, .homebrew, .formula, "fd"),
+                        F.request(.upgrade, .nanobrew, .formula, "ripgrep"),
+                        F.request(.install, .homebrew, .cask, "iterm2"),
+                        F.request(.upgrade, .homebrew, .cask, "zoom")]
+        let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
+        #expect(plan.problems.isEmpty)
+        #expect(Self.shapes(plan) == [
+            ["homebrew", "formula", F.brewPath, "install", "--formula", "fd"],
+            ["homebrew", "cask", F.brewPath, "install", "--cask", "iterm2"],
+            ["nanobrew", "formula", F.nbPath, "upgrade", "ripgrep"],
+            ["homebrew", "formula", F.brewPath, "update"],
+            ["homebrew", "formula", F.brewPath, "upgrade", "wget"],
+            ["homebrew", "cask", F.brewPath, "upgrade", "--cask", "zoom"],
+        ])
+        let firstHomebrewUpgrade = plan.steps.firstIndex { $0.engine == .homebrew && !$0.refs.isEmpty
+            && $0.operation == .upgrade }
+        #expect(plan.steps.firstIndex(where: \.isHomebrewRefresh) == firstHomebrewUpgrade.map { $0 - 1 })
+        #expect(plan.steps.filter(\.isHomebrewRefresh).count == 1)
+        // Nothing is chained to the step before it: not the refresh to nanobrew's upgrade, not wget to the refresh.
+        #expect(plan.steps.allSatisfy { !$0.dependsOnPrevious && !$0.requiresPassedCheck })
+    }
+
+    @Test func homebrewUpgradeThatCantBePlannedLeavesNoRefresh() {
+        let variants = F.request(.upgrade, .homebrew, .formula, "wget", options: InstallOptions(variants: ["+x11"]))
+        let refused = ActionPlanner.make([variants], engines: F.engines, order: F.order)
+        #expect(refused.steps.isEmpty)
+        #expect(refused.problems == ["Homebrew: wget: Homebrew has no variants"])
+        #expect(refused.notes.isEmpty)
+
+        // Another engine's update still runs, without a refresh for Homebrew.
+        let mixed = ActionPlanner.make([variants, F.request(.upgrade, .nanobrew, .formula, "ripgrep")],
+                                       engines: F.engines, order: F.order)
+        #expect(Self.shapes(mixed) == [["nanobrew", "formula", F.nbPath, "upgrade", "ripgrep"]])
+        #expect(mixed.problems == ["Homebrew: wget: Homebrew has no variants"])
+    }
+
+    @Test func plansWithoutHomebrewUpgradesHaveNoRefresh() {
+        let plans: [[ActionRequest]] = [
+            [F.request(.upgrade, .macports, .port, "curl")],
+            [F.request(.upgrade, .nanobrew, .formula, "ripgrep"), F.request(.upgrade, .mas, .app, "497799835")],
+            [F.request(.upgrade, .nanobrew, .cask, "zoom"), F.request(.install, .homebrew, .formula, "jq")],
+            [F.request(.remove, .homebrew, .formula, "wget"), F.request(.upgrade, .macports, .port, "figlet")],
+        ]
+        for requests in plans {
+            let plan = ActionPlanner.make(requests, engines: F.engines, order: F.order)
+            #expect(!plan.steps.isEmpty, "\(requests.map(\.package.id))")
+            #expect(!plan.steps.contains { $0.gateGroup == RunStep.homebrewRefreshGroup || $0.isHomebrewRefresh },
+                    "\(requests.map(\.package.id))")
+            #expect(!plan.steps.contains { $0.spec.arguments == ["update"] }, "\(requests.map(\.package.id))")
+        }
+    }
+
+    @Test func homebrewThatCantRefreshStillUpdatesAndSaysSo() {
+        let engines: [any Engine] = [UnrefreshableHomebrew(wrapping: F.engines[0])]
+        let requests = [F.request(.upgrade, .homebrew, .formula, "wget"),
+                        F.request(.upgrade, .homebrew, .cask, "blackhole-2ch")]
+        let plan = ActionPlanner.make(requests, engines: engines, order: F.order)
+        #expect(plan.problems.isEmpty)
+        #expect(Self.shapes(plan) == [
+            ["homebrew", "formula", F.brewPath, "upgrade", "wget"],
+            ["homebrew", "cask", F.brewPath, "upgrade", "--cask", "blackhole-2ch"],
+        ])
+        #expect(plan.notes == ["Homebrew can't refresh first (brew update can't run here). Its updates still run."])
+
+        // A stand-in that has no refresh at all runs the updates as they are, and says nothing.
+        let plain = ActionPlanner.make(requests, engines: [MoveFakeEngine(wrapping: F.engines[0])], order: F.order)
+        #expect(plain.steps.map(\.spec.arguments) == [["upgrade", "wget"], ["upgrade", "--cask", "blackhole-2ch"]])
+        #expect(plain.notes.isEmpty)
+        #expect(plain.problems.isEmpty)
     }
 
     // MARK: nanobrew casks
@@ -487,9 +642,10 @@ enum PlanFixtures {
         #expect(plan.problems.isEmpty)
         #expect(plan.steps.map(\.spec.arguments) == [["install", "--formula", "fd", "bat"],
                                                      ["install", "--cask", "iterm2", "rectangle"],
+                                                     ["update"],
                                                      ["upgrade", "wget", "jq"],
                                                      ["upgrade", "--cask", "firefox", "zoom"]])
-        #expect(plan.steps.map(\.kind) == [.formula, .cask, .formula, .cask])
+        #expect(plan.steps.map(\.kind) == [.formula, .cask, .formula, .formula, .cask])
         for engine in F.engines {
             for operation in [PackageOperation.install, .upgrade, .remove] {
                 #expect(engine.maxTargetsPerCommand(for: operation) == nil, "\(engine.id) \(operation)")

@@ -90,6 +90,23 @@ extension RunStep {
                 title: "MacPorts: refresh the port catalogue", gateGroup: macPortsCatalogueRefreshGroup)
     }
 
+    /// The group of Homebrew's refresh step. Nothing waits on it: the group only marks the step.
+    public static let homebrewRefreshGroup = "homebrew-update"
+
+    /// Homebrew's refresh (`brew update`, from `PackageDataUpdating.updateCommand()`): the first Homebrew step of every
+    /// Homebrew update run, so Homebrew, its taps and its package data are up to date before anything updates. Unlike
+    /// MacPorts' refresh, no update waits on it: when it fails, the updates still run with the package data Homebrew
+    /// already had (`HOMEBREW_FORCE_API_AUTO_UPDATE` refreshes most of that anyway).
+    public static func homebrewRefresh(_ spec: CommandSpec) -> RunStep {
+        RunStep(engine: .homebrew, kind: .formula, operation: .upgrade, spec: spec,
+                title: "Homebrew: refresh Homebrew and its taps", gateGroup: homebrewRefreshGroup)
+    }
+
+    /// True for the step `homebrewRefresh` makes.
+    public var isHomebrewRefresh: Bool {
+        gateGroup == Self.homebrewRefreshGroup && engine == .homebrew && refs.isEmpty
+    }
+
     /// Cargo's Set Up (Plan 9 Task 11): Rust's stable toolchain, with `spec` from `CargoEngine.toolchainSetup`. A Cargo
     /// step with no `setupTarget`, so it runs as the user (`.user`) through RunSession, which scrubs its output like
     /// any language tool's; never through the helper. After rustup's package (`afterPackage`) it runs only if that

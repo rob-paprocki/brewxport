@@ -14,14 +14,19 @@ public struct RunLog: Sendable, Equatable {
     public private(set) var openStep: Int?
     private let titles: [String]
     private let operations: [PackageOperation]
-    /// Which steps are check steps or MacPorts' catalogue refresh. Their titles say what they do, so they're logged
-    /// without a verb.
+    /// Which steps are check steps, MacPorts' catalogue refresh or Homebrew's refresh. Their titles say what they do,
+    /// so they're logged without a verb.
     private let titledAlone: [Bool]
     /// Which steps are a MacPorts catalogue refresh that later upgrades wait on. When one fails, `RunSession` skips
     /// those upgrades without a word, so the log says why.
     private let refreshesGatingUpgrades: [Bool]
+    /// Which steps are Homebrew's refresh. Nothing waits on it, so when it fails the log says the updates still run.
+    /// A failed `brew update` is often partial (one tap it couldn't fetch, the rest refreshed), so the note points at
+    /// Homebrew's own message instead of claiming the data is old.
+    private let homebrewRefreshes: [Bool]
 
     private static let catalogueRefreshSkipNote = "Skipped: the MacPorts catalogue refresh failed."
+    static let homebrewRefreshFailedNote = "The updates still run. Homebrew's message above says what it couldn't refresh."
 
     /// Every step is worded as an update.
     public init(titles: [String] = []) {
@@ -29,14 +34,18 @@ public struct RunLog: Sendable, Equatable {
         self.operations = titles.map { _ in .upgrade }
         self.titledAlone = titles.map { _ in false }
         self.refreshesGatingUpgrades = titles.map { _ in false }
+        self.homebrewRefreshes = titles.map { _ in false }
     }
 
-    /// Each step is worded by its operation: "Installing", "Updating" or "Removing". A check step and MacPorts'
-    /// catalogue refresh are logged by their titles alone.
+    /// Each step is worded by its operation: "Installing", "Updating" or "Removing". A check step, MacPorts' catalogue
+    /// refresh and Homebrew's refresh are logged by their titles alone.
     public init(steps: [RunStep]) {
         self.titles = steps.map(\.title)
         self.operations = steps.map(\.operation)
-        self.titledAlone = steps.map { $0.verifyInstalled != nil || $0.isMacPortsCatalogueRefresh }
+        self.titledAlone = steps.map {
+            $0.verifyInstalled != nil || $0.isMacPortsCatalogueRefresh || $0.isHomebrewRefresh
+        }
+        self.homebrewRefreshes = steps.map(\.isHomebrewRefresh)
         self.refreshesGatingUpgrades = steps.indices.map { index in
             steps[index].isMacPortsCatalogueRefresh && steps[(index + 1)...].contains {
                 $0.requiresAllEarlier && $0.gateGroup == RunStep.macPortsCatalogueRefreshGroup
@@ -87,6 +96,9 @@ public struct RunLog: Sendable, Equatable {
                 note("\(title(index)) failed (exit code \(code)).", isError: true)
                 if refreshesGatingUpgrades.indices.contains(index), refreshesGatingUpgrades[index] {
                     note(Self.catalogueRefreshSkipNote, isError: true)
+                }
+                if homebrewRefreshes.indices.contains(index), homebrewRefreshes[index] {
+                    note(Self.homebrewRefreshFailedNote)
                 }
             }
         case .cancelled:

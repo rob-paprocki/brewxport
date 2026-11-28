@@ -27,7 +27,7 @@ struct UpdatesView: View {
         .onChange(of: list.selection.selected) { _, refs in model.selectionChanged(refs) }
         .toolbar {
             ToolbarItem {
-                if list.loading {
+                if model.checkingForUpdates {
                     ProgressView().controlSize(.small).accessibilityLabel("Checking for updates")
                 }
             }
@@ -71,7 +71,7 @@ struct UpdatesView: View {
 
     @ViewBuilder private func content(_ updates: UpdatesModel, _ list: PackageListState) -> some View {
         if list.rows.isEmpty {
-            if list.loading {
+            if model.checkingForUpdates {
                 ProgressView("Checking every engine for updates…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {

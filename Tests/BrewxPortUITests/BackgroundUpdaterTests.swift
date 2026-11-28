@@ -386,6 +386,22 @@ import BrewxPortRun
         #expect(h.windowOpens.count == 0)
     }
 
+    /// Homebrew's refresh runs as the user, so it never makes an update need the password: a formula's update is
+    /// still password-free with it in front, a cask's still isn't.
+    @Test func homebrewRefreshKeepsFormulaUpdatesPasswordFree() async {
+        let h = await harness([wget, firefox])
+        let formula = ActionRequest(operation: .upgrade, package: wget)
+        let cask = ActionRequest(operation: .upgrade, package: firefox)
+        for request in [formula, cask] {
+            let steps = ActionPlanner.make([request], engines: PlanFixtures.engines, order: h.model.engineOrder).steps
+            #expect(steps.count == 2)
+            #expect(steps.first?.isHomebrewRefresh == true)
+            #expect(steps.first.map(RunRouting.route(for:)) == .user)
+        }
+        #expect(h.background.isPasswordFree(formula))
+        #expect(!h.background.isPasswordFree(cask))
+    }
+
     @Test func ignoredAndSkippedNeverAutoUpdate() async {
         let executor = FakeRunExecutor(events: [], hang: true)
         let h = await harness([wget, jq, ada, curl], mode: .passwordFree, executor: executor)
@@ -1197,6 +1213,562 @@ import BrewxPortRun
         #expect(h.background.state == .idle)
     }
 
+    // MARK: brew update before every check
+
+    /// A version only `brew update` brings (one from a third-party tap).
+    let terraform = package(.homebrew, .formula, "terraform")
+
+    /// The refreshes and queries asked for since `start` (a `FakeCatalog.log` count).
+    func asked(_ h: Harness, since start: Int) -> [String] { Array(h.catalog.log[start...]) }
+
+    @Test func liveCatalogRefreshesThroughTheSeam() async {
+        // The live catalog's own `updatePackageData()` answers, not the seam's default (false).
+        let runner = UIFakeRunner([["update"]: CommandResult(exitCode: 0, stdout: "", stderr: "")])
+        let brew = HomebrewEngine(runner: runner, executable: URL(fileURLWithPath: "/opt/homebrew/bin/brew"),
+                                  arch: .arm64)
+        let live: any PackageQuerying = PackageCatalog(engines: [brew], arch: .arm64)
+        #expect(await live.updatePackageData())
+        #expect(runner.calls == [["update"]])
+        // Without an engine that has a refresh it's false, as the default is.
+        let none: any PackageQuerying = PackageCatalog(engines: [], arch: .arm64)
+        #expect(await none.updatePackageData() == false)
+    }
+
+    @Test func checkNowAndScheduledCheckRefreshOnceBeforeTheirReload() async {
+        let h = await harness([wget])
+        h.catalog.refreshResult = true
+        let reloads = h.model.listReloadCount
+        // Check Now: `brew update` first, then the reload the check reads, with the version the refresh brought.
+        h.catalog.script(.outdated, .homebrew, packages: [wget, terraform])
+        var start = h.catalog.log.count
+        await h.background.checkNow()
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(asked(h, since: start).first == "refresh")
+        #expect(asked(h, since: start).filter { $0 == "refresh" }.count == 1)
+        #expect(asked(h, since: start).contains("outdated"))
+        #expect(h.model.listReloadCount == reloads + 1)
+        #expect(h.available.map(\.title) == ["2 updates available"])
+        // A scheduled check: the same.
+        h.background.scheduleFromSettings()
+        start = h.catalog.log.count
+        await h.scheduler.fire()
+        #expect(h.catalog.refreshCalls == 2)
+        #expect(asked(h, since: start).first == "refresh")
+        #expect(asked(h, since: start).filter { $0 == "refresh" }.count == 1)
+        #expect(asked(h, since: start).contains("outdated"))
+        #expect(h.model.listReloadCount == reloads + 2)
+    }
+
+    /// The harness of `launchChecksWhenOverdue`: the last check was 13 hours ago, so launch checks, reading the
+    /// launch's own load (`reload: false`).
+    func overdueAtLaunch() async -> Harness {
+        let store = MemoryStore()
+        await checked(at: Self.start.addingTimeInterval(-13 * 3600), store: store)
+        let h = await harness([wget, jq], store: store)
+        h.background.settings.introShown = true
+        return h
+    }
+
+    @Test func launchCheckReloadsOnceMoreAfterARefresh() async throws {
+        let h = await overdueAtLaunch()
+        h.catalog.refreshResult = true
+        let gate = Gate()
+        h.catalog.refreshGate = gate
+        // The launch's load of Updates takes a while.
+        let load = Gate()
+        h.catalog.script(.outdated, .homebrew, FakeCatalog.Script(result: .success([wget, jq]), gate: load))
+        let reloads = h.model.listReloadCount
+        let start = h.catalog.log.count
+        h.model.start()
+        // The refresh waits for it.
+        #expect(await waitUntil { load.waiting == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        // The version the refresh brings is read by one more reload, after it.
+        h.catalog.script(.outdated, .homebrew, packages: [wget, jq, terraform])
+        load.release()
+        #expect(await waitUntil { gate.waiting == 1 })
+        #expect(h.model.listReloadCount == reloads + 1)
+        let refreshAt = try #require(asked(h, since: start).firstIndex(of: "refresh"))
+        #expect(asked(h, since: start)[..<refreshAt].contains("outdated"))
+        gate.release()
+        #expect(await waitUntil { h.background.lastChecked == Self.start })
+        #expect(h.model.listReloadCount == reloads + 2)
+        #expect(asked(h, since: start)[(refreshAt + 1)...].contains("outdated"))
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(h.available.map(\.title) == ["3 updates available"])
+    }
+
+    @Test func launchCheckWithoutARefreshReadsTheLaunchLoad() async throws {
+        // `brew update` didn't finish (or there's no Homebrew): the check reads the launch's load, as before.
+        let h = await overdueAtLaunch()
+        let reloads = h.model.listReloadCount
+        let start = h.catalog.log.count
+        h.model.start()
+        #expect(await waitUntil { h.background.lastChecked == Self.start })
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(h.model.listReloadCount == reloads + 1)
+        let refreshAt = try #require(asked(h, since: start).firstIndex(of: "refresh"))
+        #expect(asked(h, since: start)[..<refreshAt].contains("outdated"))
+        #expect(!asked(h, since: start)[(refreshAt + 1)...].contains("outdated"))
+        #expect(h.available.map(\.title) == ["2 updates available"])
+    }
+
+    /// Whether the menu bar's Update items (each manager's, and Update All) are on.
+    func menuUpdateItemsEnabled(_ model: BrewxPortAppModel) -> [Bool] {
+        MenuBarItems.make(model: model).compactMap { item in
+            guard case .button(_, .update(_), let enabled) = item else { return nil }
+            return enabled
+        }
+    }
+
+    @Test func noRunStartsDuringTheRefreshAndUpdatesShowsItAsChecking() async {
+        // Runs end at once, so one that started when it shouldn't fails the test rather than hold the check.
+        let executor = FakeRunExecutor()
+        let h = await harness([wget, jq], executor: executor)
+        h.catalog.refreshResult = true
+        let gate = Gate()
+        h.catalog.refreshGate = gate
+        #expect(h.model.canUpdateAll && h.model.canMenuUpdate && !h.model.checkingForUpdates)
+        #expect(menuUpdateItemsEnabled(h.model) == [true, true])
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { gate.waiting == 1 })
+        // While `brew update` goes, the model is busy: Update all, the menu bar's Update items, the section's and the
+        // row's Update, and a background run all start nothing, so no run's own `brew update` meets its lock.
+        #expect(h.model.refreshingPackageData && h.model.busy)
+        #expect(!h.model.canUpdateAll && !h.model.canMenuUpdate)
+        #expect(menuUpdateItemsEnabled(h.model) == [false, false])
+        h.model.updateAll()
+        h.model.updateAll(engine: .homebrew)
+        h.model.menuUpdate(engine: nil)
+        h.model.perform(.update, on: [wget.id])
+        let requests = h.model.updates.updateAllRequests()
+        #expect(requests.count == 2)
+        #expect(!h.model.installRequests(requests))
+        #expect(!h.model.installRequests(requests, origin: .background))
+        // Updates shows it as checking.
+        #expect(h.model.checkingForUpdates)
+        #expect(!h.model.updates.list.loading)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(executor.runs.isEmpty)
+        #expect(h.windowOpens.count == 0)
+        // Once it's done, all of that clears.
+        gate.release()
+        await check.value
+        #expect(!h.model.refreshingPackageData && !h.model.busy && !h.model.checkingForUpdates)
+        #expect(h.model.canUpdateAll && h.model.canMenuUpdate)
+        #expect(menuUpdateItemsEnabled(h.model) == [true, true])
+        #expect(h.catalog.refreshCalls == 1)
+        h.model.updateAll()
+        #expect(await waitUntil { executor.runs.count == 1 && !h.model.run.isRunning })
+    }
+
+    @Test func automaticRunWaitsForTheRefresh() async {
+        // Update what doesn't need a password: the check's own automatic run starts only after `brew update`.
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget], mode: .passwordFree, executor: executor)
+        h.catalog.refreshResult = true
+        let gate = Gate()
+        h.catalog.refreshGate = gate
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { gate.waiting == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(executor.runs.isEmpty)
+        gate.release()
+        await check.value
+        #expect(!h.model.refreshingPackageData)
+        #expect(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        Self.succeed(executor, run: 0)
+        #expect(await waitUntil { !h.model.run.isRunning })
+    }
+
+    @Test func menuBarSaysCheckingDuringTheRefresh() async {
+        let h = await harness([])
+        let gate = Gate()
+        h.catalog.refreshGate = gate
+        #expect(MenuBarItems.make(model: h.model).first == .text("Everything is up to date"))
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { gate.waiting == 1 })
+        #expect(MenuBarItems.make(model: h.model).first == .text("Checking for updates…"))
+        #expect(h.model.checkingForUpdates)
+        // Check Now is off while the check goes, as before.
+        #expect(MenuBarItems.make(model: h.model).contains(.button("Check Now", .checkNow, enabled: false)))
+        gate.release()
+        await check.value
+        #expect(MenuBarItems.make(model: h.model).first == .text("Everything is up to date"))
+        #expect(!h.model.checkingForUpdates)
+    }
+
+    @Test func runStartedWhileTheCheckWaitsForAListLoadComesBeforeTheRefresh() async {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget, jq], executor: executor)
+        h.catalog.refreshResult = true
+        // The lists are loading when the check comes, and Installed takes a while.
+        let load = Gate()
+        h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([]), gate: load))
+        h.model.refreshLists()
+        #expect(await waitUntil { load.waiting == 1 })
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        // The person starts a run meanwhile: nothing holds it back yet.
+        h.model.updateAll()
+        #expect(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        h.catalog.script(.installed, .homebrew, packages: [])
+        load.release()
+        try? await Task.sleep(for: .milliseconds(50))
+        // The refresh waits for the run.
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(!h.model.refreshingPackageData)
+        // The run updated jq; once it ends, the refresh comes (once), and the reload after it lists only wget.
+        h.catalog.script(.outdated, .homebrew, packages: [wget])
+        executor.hang = false
+        executor.finish([.finished(0, 0), .done])
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(h.available.map(\.title) == ["1 update available"])
+        #expect(h.background.lastChecked == Self.start)
+    }
+
+    @Test func refreshWaitsForTheInstalledLoad() async {
+        let h = await harness([wget])
+        h.catalog.refreshResult = true
+        let load = Gate()
+        h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([]), gate: load))
+        h.model.refreshLists()
+        #expect(await waitUntil { load.waiting == 1 && !h.model.updates.list.loading })
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        h.catalog.script(.installed, .homebrew, packages: [])
+        load.release()
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+    }
+
+    @Test func refreshWaitsForARunBeingPrepared() async {
+        // A nanobrew cask install looks its route up before its run starts (`preparing`): that run would start in
+        // the middle of `brew update`, so the refresh waits for it.
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget], executor: executor)
+        h.catalog.refreshResult = true
+        let lookup = Gate()
+        let ref = PackageRef(engine: .nanobrew, kind: .cask, name: "firefox")
+        h.catalog.scriptInfo(ref, .init(result: .success(PackageDetails(ref: ref, installerNeedsRoot: false)),
+                                        gate: lookup))
+        let firefox = Package(id: ref, displayName: "firefox", installedVersion: nil, latestVersion: "2")
+        #expect(h.model.installRequests([ActionRequest(operation: .install, package: firefox)]))
+        #expect(h.model.preparing)
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        // The lookup ends and its run starts: the refresh waits for that run too.
+        lookup.release()
+        #expect(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        executor.hang = false
+        executor.finish([.finished(0, 0), .done])
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+    }
+
+    @Test func stoppingTheUpdaterDuringTheRefreshLeavesNothingBusy() async {
+        let h = await harness([wget])
+        let gate = Gate()
+        h.catalog.refreshGate = gate
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { gate.waiting == 1 })
+        #expect(h.model.busy)
+        h.background.stop()
+        #expect(!h.model.refreshingPackageData && !h.model.busy && h.model.canUpdateAll)
+        gate.release()
+        await check.value
+        #expect(!h.model.refreshingPackageData && !h.model.busy)
+    }
+
+    @Test func refreshWaitsForTheRunAndTheReloadAtItsEnd() async {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget], executor: executor)
+        h.catalog.refreshResult = true
+        h.model.updateAll()
+        #expect(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        let reloads = h.model.listReloadCount
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        // The run ends; its end's reload takes a while, and the refresh waits for it too.
+        let load = Gate()
+        h.catalog.script(.outdated, .homebrew, FakeCatalog.Script(result: .success([wget]), gate: load))
+        executor.hang = false
+        executor.finish([.finished(0, 0), .done])
+        #expect(await waitUntil { load.waiting == 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        // Then the refresh, and a reload after it that finds the version it brought.
+        h.catalog.script(.outdated, .homebrew, packages: [wget, terraform])
+        load.release()
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(h.model.listReloadCount == reloads + 2)
+        #expect(h.available.map(\.title) == ["2 updates available"])
+    }
+
+    @Test func lowPowerDefersTheRefreshWithTheScheduledCheck() async {
+        let conditions = FakeConditions()
+        conditions.batteryLow = true
+        let h = await harness([wget], conditions: conditions)
+        h.catalog.refreshResult = true
+        h.background.scheduleFromSettings()
+        await h.scheduler.fire()
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(h.background.lastChecked == nil)
+        // Power back: the deferred check runs, `brew update` first.
+        conditions.batteryLow = false
+        conditions.change()
+        #expect(await waitUntil { h.background.lastChecked == Self.start })
+        #expect(h.catalog.refreshCalls == 1)
+    }
+
+    // MARK: brew update waits for the person
+
+    /// Homebrew's Ruby going from 4.0 to 4.1, which RubyGems' tools run on: updating it by hand asks first.
+    let rubyMinor = formula("ruby", "4.0.10", "4.1.0")
+
+    /// A harness whose Updates holds `rubyMinor` (RubyGems runs on it), with a run executor that hangs until told, and
+    /// a check's `brew update` held at `gate`.
+    func warningHarness(_ executor: FakeRunExecutor, gate: Gate) async -> Harness {
+        let gem = FakeLanguageEngine(.gem, uses: [RuntimeUse(formula: "ruby")])
+        let h = await runtimeHarness([rubyMinor], languages: [gem], mode: .notify, executor: executor)
+        h.catalog.refreshResult = true
+        h.catalog.refreshGate = gate
+        return h
+    }
+
+    @Test func refreshWaitsForTheRuntimeWarning() async throws {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let gate = Gate()
+        let h = await warningHarness(executor, gate: gate)
+        h.model.perform(.update, on: [rubyMinor.id])
+        #expect(h.model.runtimeWarning != nil)
+        // A check while the warning is up: its `brew update` waits, so the model isn't busy when the person answers.
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(!h.model.refreshingPackageData && !h.model.busy)
+        // The person confirms: the update they asked for runs (it isn't dropped), and the refresh waits for it.
+        h.model.confirmRuntimeUpdate()
+        #expect(h.model.runtimeWarning == nil)
+        try #require(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        #expect(executor.runs[0].steps.flatMap(\.refs).contains(rubyMinor.id))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        // Once the run ends, the refresh comes, once.
+        Self.succeed(executor, run: 0)
+        #expect(await waitUntil { gate.waiting == 1 })
+        gate.release()
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(!h.model.busy)
+    }
+
+    @Test func refreshWaitsAgainWhenTheWarningComesBackDuringAListLoad() async throws {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let gate = Gate()
+        let h = await warningHarness(executor, gate: gate)
+        h.model.perform(.update, on: [rubyMinor.id])
+        #expect(h.model.runtimeWarning != nil)
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        // A reload of the lists is going, and takes a while.
+        let load = Gate()
+        h.catalog.script(.outdated, .homebrew, FakeCatalog.Script(result: .success([rubyMinor]), gate: load))
+        h.model.refreshLists()
+        #expect(await waitUntil { load.waiting == 1 })
+        // The person cancels the warning, so the check goes on to wait for the load; they ask again before it ends.
+        h.model.cancelRuntimeUpdate()
+        try? await Task.sleep(for: .milliseconds(50))
+        h.model.perform(.update, on: [rubyMinor.id])
+        #expect(h.model.runtimeWarning != nil)
+        h.catalog.script(.outdated, .homebrew, packages: [rubyMinor])
+        load.release()
+        #expect(await waitUntil { !h.model.updates.list.loading })
+        try? await Task.sleep(for: .milliseconds(50))
+        // The warning is up again when the load ends: the refresh waits for the person once more.
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(!h.model.busy)
+        h.model.confirmRuntimeUpdate()
+        try #require(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        Self.succeed(executor, run: 0)
+        #expect(await waitUntil { gate.waiting == 1 })
+        gate.release()
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+    }
+
+    @Test func refreshWaitsForTheUninstallSheet() async throws {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await runtimeHarness([wget], languages: [], mode: .notify, executor: executor)
+        h.catalog.refreshResult = true
+        let gate = Gate()
+        h.catalog.refreshGate = gate
+        await h.model.installed.settled()
+        #expect(h.model.installed.list.byRef[wget.id] != nil)
+        h.model.perform(.uninstall, on: [wget.id])
+        try #require(await waitUntil { if case .ready = h.model.uninstall.state { true } else { false } })
+        // A check while the sheet is up: its `brew update` waits, so the sheet's Uninstall button still works.
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(!h.model.refreshingPackageData && !h.model.busy)
+        h.model.uninstall.confirm()
+        try #require(await waitUntil { h.model.run.isRunning && executor.runs.count == 1 })
+        #expect(executor.runs[0].steps.map(\.operation) == [.remove])
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        // Once the uninstall ends, the refresh comes, once.
+        Self.succeed(executor, run: 0)
+        #expect(await waitUntil { gate.waiting == 1 })
+        gate.release()
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(!h.model.busy && h.model.uninstall.state == .hidden)
+    }
+
+    @Test func refreshWaitsForAnExport() async {
+        let executor = FakeRunExecutor(events: [], hang: true)
+        let h = await harness([wget], mode: .passwordFree, executor: executor)
+        h.catalog.refreshResult = true
+        let refresh = Gate()
+        h.catalog.refreshGate = refresh
+        // The person exports from the window; reading the installed packages takes a while.
+        h.model.mainWindowShowing = true
+        let gate = Gate()
+        h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([wget]), gate: gate))
+        let export = Task { await h.model.export(.bundle) }
+        #expect(await waitUntil { h.model.exporting && gate.waiting == 1 })
+        // A check meanwhile: its `brew update` waits, so the export isn't stopped as if a run had started.
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(!h.model.refreshingPackageData && !h.model.busy)
+        h.catalog.script(.installed, .homebrew, packages: [wget])
+        gate.release()
+        await export.value
+        #expect(h.model.exportMessage == nil)
+        #expect(h.model.exportToSave != nil)
+        // The window is still up, so the panel shows on it as it is: nothing asks for the window.
+        #expect(h.windowOpens.count == 0)
+        // The save panel is up: still waiting.
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(h.catalog.refreshCalls == 0)
+        // The person saves; then the refresh comes, once, and the check's automatic run after it.
+        h.model.exportFinished(.success(URL(fileURLWithPath: "/tmp/Mac.brewxportbundle")))
+        #expect(h.model.exportSaved != nil)
+        #expect(await waitUntil { refresh.waiting == 1 })
+        #expect(executor.runs.isEmpty)
+        refresh.release()
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(h.background.lastChecked == Self.start)
+        #expect(await waitUntil { executor.runs.count == 1 })
+        #expect(h.model.lastRunOrigin == .background)
+    }
+
+    @Test func exportOpensTheWindowThatClosedWhileItGathered() async {
+        let h = await harness([wget])
+        h.model.mainWindowShowing = true
+        // How often the save panel was already up when the window was asked for: it should come up on the window.
+        let opens = h.windowOpens
+        let panelUpFirst = Counter()
+        h.model.openMainWindow = { [weak model = h.model] in
+            opens.count += 1
+            if model?.exportToSave != nil { panelUpFirst.count += 1 }
+        }
+        let gate = Gate()
+        h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([wget]), gate: gate))
+        let export = Task { await h.model.export(.bundle) }
+        #expect(await waitUntil { h.model.exporting && gate.waiting == 1 })
+        // The person closes the window while the export is gathered; with checks on, BrewxPort stays in the menu bar.
+        h.model.mainWindowShowing = false
+        h.catalog.script(.installed, .homebrew, packages: [wget])
+        gate.release()
+        await export.value
+        // The window comes back for the save panel the person asked for.
+        #expect(h.windowOpens.count == 1)
+        #expect(panelUpFirst.count == 0)
+        #expect(h.model.exportToSave != nil)
+        #expect(h.model.exportMessage == nil)
+    }
+
+    @Test func exportWithNoWindowToShowItOnIsSetAsideAndChecksGoOn() async throws {
+        let h = await harness([wget])
+        h.catalog.refreshResult = true
+        // Nothing can bring the window back.
+        h.model.openMainWindow = nil
+        h.model.mainWindowShowing = true
+        let gate = Gate()
+        h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([wget]), gate: gate))
+        let export = Task { await h.model.export(.bundle) }
+        #expect(await waitUntil { h.model.exporting && gate.waiting == 1 })
+        // The window closes while the export is gathered.
+        h.model.mainWindowShowing = false
+        h.catalog.script(.installed, .homebrew, packages: [wget])
+        gate.release()
+        await export.value
+        // No sheet or panel is left up with nothing on screen: the export is set aside, and says so.
+        #expect(h.model.exportReview == nil && h.model.exportToSave == nil)
+        #expect(!h.model.modalUp && !h.model.exporting)
+        #expect(h.model.exportMessage
+            == "BrewxPort set the export aside because its window closed. Export again to save it.")
+        // A check afterwards doesn't wait for a panel nobody can answer. Bounded, so a check left waiting fails the
+        // test rather than hang it.
+        let done = Done()
+        let check = Task {
+            await h.background.checkNow()
+            done.value = true
+        }
+        try #require(await waitUntil { done.value })
+        await check.value
+        #expect(h.catalog.refreshCalls == 1)
+        #expect(h.background.lastChecked == Self.start)
+    }
+
+    @Test func stoppingTheUpdaterWhileACheckWaitsForThePersonEndsTheCheck() async throws {
+        let executor = FakeRunExecutor(events: [], hang: true)
+        let h = await harness([wget], mode: .passwordFree, executor: executor)
+        h.catalog.refreshResult = true
+        h.model.showOpenPanel()
+        #expect(h.model.modalUp)
+        let done = Done()
+        let check = Task {
+            await h.background.checkNow()
+            done.value = true
+        }
+        #expect(await waitUntil { h.background.state == .checking })
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(h.catalog.refreshCalls == 0)
+        // The check returns, and nothing is left busy, checking or waiting. Bounded: a check sent back to wait for
+        // the panel (a stop that let the waiters go on) would never return, and the test fails rather than hang.
+        h.background.stop()
+        try #require(await waitUntil { done.value })
+        await check.value
+        #expect(h.background.state == .idle)
+        #expect(!h.model.refreshingPackageData && !h.model.busy)
+        #expect(h.catalog.refreshCalls == 0)
+        // The panel closing starts nothing.
+        h.model.showingOpenPanel = false
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(h.catalog.refreshCalls == 0)
+        #expect(executor.runs.isEmpty)
+        #expect(h.notifier.posts.isEmpty)
+    }
+
     // MARK: Battery
 
     @Test func lowBatteryDefersScheduledCheckButNotCheckNow() async {
@@ -1331,7 +1903,9 @@ import BrewxPortRun
             .first { $0.action == .update }?.isEnabled == true)
         await h.background.checkNow()
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map(\.engine) == [.homebrew])
+        // Homebrew's refresh, then wget.
+        #expect(executor.runs[0].steps.map(\.engine) == [.homebrew, .homebrew])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         #expect(!executor.runs[0].steps.flatMap(\.spec.arguments).contains("ripgrep"))
         #expect(h.available.isEmpty)
     }
@@ -1347,7 +1921,9 @@ import BrewxPortRun
                                   listed: [.gem: [rake]], mode: .passwordFree, executor: executor)
         await h.background.checkNow()
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map(\.engine) == [.homebrew])
+        // Homebrew's refresh, then wget.
+        #expect(executor.runs[0].steps.map(\.engine) == [.homebrew, .homebrew])
+        #expect(executor.runs[0].steps.first?.isHomebrewRefresh == true)
         #expect(h.available.map(\.title) == ["1 update available"])
         #expect(h.available.first?.body == "RubyGems 1")
         #expect(h.model.updates.updateAllRequests().map(\.package.id) == [rake.id, wget.id])
@@ -1657,12 +2233,14 @@ import BrewxPortRun
                               engines: PlanFixtures.engines + [ToolEngine(id: .pipx, limit: 1)])
         await h.background.checkNow()
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map(\.refs) == [[wget.id], [black.id], [isort.id]])
+        // Homebrew's refresh (step 0) names no package.
+        #expect(executor.runs[0].steps.map(\.refs) == [[], [wget.id], [black.id], [isort.id]])
+        #expect(executor.runs[0].steps[0].isHomebrewRefresh)
         // After the run, Homebrew no longer lists wget, and pipx couldn't look black or isort up: both vanish.
         h.catalog.script(.outdated, .homebrew, packages: [])
         h.catalog.script(.outdated, .pipx, FakeCatalog.Script(result: .success([]), unchecked: notChecked))
-        executor.finish([.started(0), .finished(0, 0), .started(1), .finished(1, 1), .started(2), .finished(2, 0),
-                         .done])
+        executor.finish([.started(0), .finished(0, 0), .started(1), .finished(1, 0), .started(2), .finished(2, 1),
+                         .started(3), .finished(3, 0), .done])
         #expect(await waitUntil { h.summaries.count == 1 })
         #expect(h.summaries.first?.title == "Updated 2. 1 failed: black")
         #expect(h.summaries.first?.body == "isort, wget")
@@ -1707,9 +2285,11 @@ import BrewxPortRun
         let h = await harness([wget, jq], mode: .passwordFree, executor: executor)
         await h.background.checkNow()
         #expect(await waitUntil { executor.runs.count == 1 })
-        #expect(executor.runs[0].steps.map(\.refs) == [[jq.id, wget.id]])
+        // Homebrew's refresh (step 0) names no package.
+        #expect(executor.runs[0].steps.map(\.refs) == [[], [jq.id, wget.id]])
+        #expect(executor.runs[0].steps[0].isHomebrewRefresh)
         h.catalog.script(.outdated, .homebrew, packages: [jq])
-        executor.finish([.started(0), .finished(0, 1), .done])
+        executor.finish([.started(0), .finished(0, 0), .started(1), .finished(1, 1), .done])
         #expect(await waitUntil { h.summaries.count == 1 })
         #expect(h.summaries.first?.title == "Updated 1. 1 failed: jq")
         #expect(h.summaries.first?.body == "wget")
@@ -1743,13 +2323,15 @@ import BrewxPortRun
             await h.background.checkNow()
             #expect(await waitUntil { executor.runs.count == 1 })
             let steps = executor.runs[0].steps
-            #expect(steps.map(\.refs) == [[ada.id], [jq.id, wget.id]])
+            // nanobrew's ada, Homebrew's refresh (naming no package), then Homebrew's batch.
+            #expect(steps.map(\.refs) == [[ada.id], [], [jq.id, wget.id]])
+            #expect(steps[1].isHomebrewRefresh)
             // After the run Homebrew can't answer; nanobrew no longer lists ada.
             let broke = EngineError(engine: .homebrew, message: "brew broke")
             h.catalog.script(.outdated, .homebrew, FakeCatalog.Script(result: .failure(broke)))
             h.catalog.script(.outdated, .nanobrew, packages: [])
-            executor.finish([.started(0), .finished(0, 0), .started(1), .finished(1, homebrewSucceeds ? 0 : 1),
-                             .done])
+            executor.finish([.started(0), .finished(0, 0), .started(1), .finished(1, 0), .started(2),
+                             .finished(2, homebrewSucceeds ? 0 : 1), .done])
             #expect(await waitUntil { h.summaries.count == 1 })
             if homebrewSucceeds {
                 #expect(h.summaries.first?.title == "Updated 3")
@@ -1868,17 +2450,27 @@ import BrewxPortRun
     @Test func automaticRunWaitsForAnExport() async {
         let executor = FakeRunExecutor(events: [], hang: true)
         let h = await harness([wget], mode: .passwordFree, executor: executor)
-        // The person exports; reading the installed packages takes a while.
+        h.catalog.refreshResult = true
+        // A check's reload after its `brew update` takes a while.
+        let reload = Gate()
+        h.catalog.script(.outdated, .homebrew, FakeCatalog.Script(result: .success([wget]), gate: reload))
+        let check = Task { await h.background.checkNow() }
+        #expect(await waitUntil { reload.waiting == 1 })
+        #expect(h.catalog.refreshCalls == 1 && !h.model.busy)
+        // The person exports from the window meanwhile; reading the installed packages takes a while.
+        h.model.mainWindowShowing = true
         let gate = Gate()
         h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([wget]), gate: gate))
         let export = Task { await h.model.export(.bundle) }
         #expect(await waitUntil { h.model.exporting && gate.waiting == 1 })
-        // A check meanwhile: it tells, and its automatic run waits rather than stop the export.
-        await h.background.checkNow()
+        // The check tells, and its automatic run waits rather than stop the export.
+        h.catalog.script(.outdated, .homebrew, packages: [wget])
+        reload.release()
+        await check.value
         try? await Task.sleep(for: .milliseconds(30))
         #expect(executor.runs.isEmpty)
         #expect(h.available.count == 1)
-        #expect(await waitUntil { gate.waiting == 2 })
+        h.catalog.script(.installed, .homebrew, packages: [wget])
         gate.release()
         await export.value
         #expect(h.model.exportMessage == nil)
@@ -1900,6 +2492,8 @@ import BrewxPortRun
         let h = await harness([curl], mode: .everything, executor: executor, conditions: conditions)
         await h.background.checkNow()
         #expect(h.background.state == .waitingForUser(count: 1))
+        // The person exports from the window.
+        h.model.mainWindowShowing = true
         let gate = Gate()
         h.catalog.script(.installed, .homebrew, FakeCatalog.Script(result: .success([]), gate: gate))
         let export = Task { await h.model.export(.bundle) }
@@ -1992,6 +2586,33 @@ import BrewxPortRun
         #expect(dropped.notifier.posts.isEmpty)
     }
 
+    /// A check is in its `brew update` (held at the catalog's refresh) when the harness is let go of.
+    func checkPendingOnRefresh(_ gate: Gate, done: Done) async -> Dropped {
+        let h = await harness([wget])
+        h.catalog.refreshResult = true
+        h.catalog.refreshGate = gate
+        let background = h.background
+        Task {
+            await background.checkNow()
+            done.value = true
+        }
+        _ = await waitUntil { gate.waiting == 1 && h.model.refreshingPackageData }
+        return Dropped(h)
+    }
+
+    @Test func modelGoingAwayDuringTheRefreshEndsTheCheck() async {
+        let gate = Gate()
+        let done = Done()
+        let dropped = await checkPendingOnRefresh(gate, done: done)
+        #expect(gate.waiting == 1)
+        // The check doesn't hold the model across its `brew update`: the model goes, and its busy flag with it.
+        #expect(await waitUntil { dropped.model == nil })
+        gate.release()
+        #expect(await waitUntil { done.value })
+        #expect(await waitUntil { dropped.background == nil })
+        #expect(dropped.notifier.posts.isEmpty)
+    }
+
     /// A check is waiting for a run that never ends (the person's, hanging) when the harness is let go of.
     func checkWaitingForRun(done: Done) async -> Dropped {
         let executor = FakeRunExecutor(events: [.started(0)], hang: true)
@@ -2012,6 +2633,31 @@ import BrewxPortRun
         let dropped = await checkWaitingForRun(done: done)
         #expect(await waitUntil { dropped.model == nil })
         // The wait for the run's end ends with the model, so neither the check's task nor the updater stays behind.
+        #expect(await waitUntil { done.value })
+        #expect(await waitUntil { dropped.background == nil })
+        #expect(dropped.notifier.posts.isEmpty)
+    }
+
+    /// A check is waiting for the person to close the open panel, before its `brew update`, when the harness is let
+    /// go of.
+    func checkWaitingForThePerson(done: Done) async -> Dropped {
+        let h = await harness([wget])
+        h.catalog.refreshResult = true
+        h.model.showOpenPanel()
+        let background = h.background
+        Task {
+            await background.checkNow()
+            done.value = true
+        }
+        _ = await waitUntil { h.background.state == .checking }
+        return Dropped(h)
+    }
+
+    @Test func modelGoingAwayEndsACheckWaitingForThePerson() async {
+        let done = Done()
+        let dropped = await checkWaitingForThePerson(done: done)
+        // The panel never closes: the model that would say so goes, and the wait ends with it.
+        #expect(await waitUntil { dropped.model == nil })
         #expect(await waitUntil { done.value })
         #expect(await waitUntil { dropped.background == nil })
         #expect(dropped.notifier.posts.isEmpty)

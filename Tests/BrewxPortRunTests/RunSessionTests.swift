@@ -1060,6 +1060,56 @@ final class VerifierProbe: @unchecked Sendable {
         #expect(log.lines.first { $0.text.hasPrefix("Skipped:") }?.isError == true)
     }
 
+    /// Homebrew's refresh as the planner makes it, then its formula and cask updates, which don't wait on it.
+    static func homebrewUpdateRun() -> [RunStep] {
+        let update = CommandSpec(executable: URL(fileURLWithPath: Steps.brewPath), arguments: ["update"],
+                                 needsRoot: false)
+        return [RunStep.homebrewRefresh(update), Steps.formula("wget"), Steps.cask("blackhole-2ch")]
+    }
+
+    @Test func failedHomebrewRefreshStillRunsHomebrewsUpdates() async {
+        let h = Harness()
+        h.runner.respond([Steps.brewPath, "update"], code: 1)
+        let steps = Self.homebrewUpdateRun()
+        let events = await collect(h.session().run(steps))
+        // The cask asks for the password up front; nothing is skipped after the refresh fails.
+        #expect(events == [
+            .needsPassword,
+            .started(0), .finished(0, 1),
+            .started(1), .finished(1, 0),
+            .started(2), .finished(2, 0),
+            .done,
+        ])
+        #expect(h.runner.streamedCalls.map(\.arguments) == [["update"], ["upgrade", "wget"],
+                                                            ["upgrade", "--cask", "blackhole-2ch"]])
+        #expect(h.runner.streamedCalls.allSatisfy { $0.executable.path == Steps.brewPath })
+
+        // The log says, once and right after the refresh's failure, that the updates still run.
+        var log = RunLog(steps: steps)
+        for event in events { log.apply(event) }
+        let texts = log.lines.map(\.text)
+        let failed = texts.firstIndex(of: "Homebrew: refresh Homebrew and its taps failed (exit code 1).")
+        #expect(failed.map { texts[$0 + 1] } == RunLog.homebrewRefreshFailedNote)
+        #expect(texts.filter { $0 == RunLog.homebrewRefreshFailedNote }.count == 1)
+        #expect(!texts.contains { $0.hasPrefix("Skipped") })
+    }
+
+    @Test func failedHomebrewRefreshStopsNoOtherEnginesSteps() async {
+        // Nothing waits on Homebrew's refresh, MacPorts' upgrades included: they wait on their own refresh only.
+        let h = Harness()
+        h.runner.respond([Steps.brewPath, "update"], code: 1)
+        let selfupdate = CommandSpec(executable: URL(fileURLWithPath: Steps.portPath), arguments: ["-N", "selfupdate"],
+                                     needsRoot: true)
+        let steps = Array(Self.homebrewUpdateRun().prefix(2)) + [RunStep.macPortsCatalogueRefresh(selfupdate),
+                                                                 Self.gatedPort(["curl"], title: "MacPorts: curl")]
+        let events = await collect(h.session().run(steps))
+        for index in 0..<4 { #expect(events.contains(.started(index)), "\(index)") }
+        #expect(events.contains(.finished(0, 1)))
+        #expect(events.contains(.finished(1, 0)))
+        #expect(events.contains(.finished(3, 0)))
+        #expect(h.helper.runCalls.map(\.arguments) == [["-N", "selfupdate"], ["-N", "upgrade", "curl"]])
+    }
+
     @Test func checkStepPassesWhenNothingMissing() async {
         let h = Harness()
         let probe = VerifierProbe()

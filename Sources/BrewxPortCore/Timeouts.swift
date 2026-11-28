@@ -5,6 +5,12 @@ public enum BrewxPortTimeouts {
     /// How long the catalog waits for one engine to answer a search, installed or outdated query.
     public static let engineQuery: Duration = .seconds(60)
 
+    /// How long an update check's `brew update` may take before it's stopped. Far longer than a query: a self-update
+    /// with its migrations can take minutes on a slow connection, and stopping it part way (`update.sh` has no
+    /// SIGTERM trap, so the runner's SIGKILL follows) can leave Homebrew half updated. It's the last resort for one
+    /// that hangs.
+    public static let homebrewUpdate: Duration = .seconds(600)
+
     /// How long the app waits for BrewxPort's helper to answer a version check, at registration and before a run.
     public static let helperCall: Duration = .seconds(5)
 

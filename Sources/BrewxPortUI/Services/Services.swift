@@ -31,10 +31,16 @@ public protocol PackageQuerying: Sendable {
     func info(_ ref: PackageRef) async throws -> PackageDetails
     /// Homebrew's third-party taps; `[]` when Homebrew is missing.
     func installedTaps() async throws -> [String]
+    /// Brings the engines' package data up to date (Homebrew's `brew update`) before an update check reads what's
+    /// outdated. True when at least one engine's refresh ran, whatever its exit code; false when none could start or
+    /// none has one, and the check then reads the lists as it would have without it. Never throws: a check goes on
+    /// with the data it has.
+    func updatePackageData() async -> Bool
 }
 
 extension PackageQuerying {
     public func installedTaps() async throws -> [String] { [] }
+    public func updatePackageData() async -> Bool { false }
 }
 
 extension PackageCatalog: PackageQuerying {}

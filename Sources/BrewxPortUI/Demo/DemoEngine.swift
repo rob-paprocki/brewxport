@@ -155,8 +155,9 @@ public actor DemoInventory {
 ///
 /// Searches go through the real engine's parser on the captured search and keep the rows whose name contains the
 /// query. Commands and privileges are the real engine's, so the steps a demo run shows are the ones BrewxPort would run.
-public final class DemoEngine: Engine, TapListing, DependentsListing, CatalogRefreshing, InstallLocationReporting,
-                                EngineNoteReporting, RuntimeReporting, ToolRepairing, ExecutableNaming {
+public final class DemoEngine: Engine, TapListing, DependentsListing, CatalogRefreshing, PackageDataUpdating,
+                                InstallLocationReporting, EngineNoteReporting, RuntimeReporting, ToolRepairing,
+                                ExecutableNaming {
     public let runner: FixtureRunner
     let wrapped: any Engine
     let inventory: DemoInventory
@@ -290,5 +291,21 @@ public final class DemoEngine: Engine, TapListing, DependentsListing, CatalogRef
             throw EngineError(engine: id, message: "\(id.displayName) has no catalogue to refresh")
         }
         return try refreshing.selfupdateCommand()
+    }
+
+    /// The real engine's package-data update (`brew update`), so a demo Homebrew update run shows the step BrewxPort
+    /// would run (the demo executor only simulates it). Throws for an engine without one.
+    public func updateCommand() throws -> CommandSpec {
+        guard let updating = wrapped as? any PackageDataUpdating else {
+            throw EngineError(engine: id, message: "\(id.displayName) has no package data to update")
+        }
+        return try updating.updateCommand()
+    }
+
+    /// Demo mode refreshes nothing: the fixtures are its package data. Unlike `updateCommand()`, the wrapped engine is
+    /// never asked (its runner is the fixture runner, which has no `brew update` to answer with), so this throws for
+    /// every engine and a check reads the fixtures as they are, with no extra reload.
+    public func updatePackageData() async throws {
+        throw EngineError(engine: id, message: "Demo mode doesn't refresh \(id.displayName)'s package data")
     }
 }

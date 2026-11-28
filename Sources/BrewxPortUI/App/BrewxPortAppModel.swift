@@ -41,7 +41,20 @@ public enum RunOrigin: Sendable { case user, background }
     public var focusSearchRequest = 0
     @ObservationIgnored private var searchFocusPending = false
     /// nanobrew cask route lookups in flight before `run.start`, or the login-shell read Cargo's Set Up waits for.
-    public private(set) var preparing = false
+    /// Its end lets an update check waiting on it (`prepared()`) go on.
+    public private(set) var preparing = false {
+        didSet { if !preparing { Self.resume(&preparedWaiters) } }
+    }
+    /// An update check's `brew update` is going (`BackgroundUpdater` sets it, and clears it when that ends or the
+    /// updater stops). It counts as `busy`, so no run starts meanwhile: the run's own `brew update` would find
+    /// Homebrew's lock taken, and its `brew upgrade` would run while Homebrew may be rewriting itself. Updates shows
+    /// it as checking (`checkingForUpdates`). Its end lets a lists retry waiting on it go on
+    /// (`packageDataRefreshed()`).
+    public internal(set) var refreshingPackageData = false {
+        didSet { if !refreshingPackageData { Self.resume(&refreshWaiters) } }
+    }
+    @ObservationIgnored private var preparedWaiters: [CheckedContinuation<Void, Never>] = []
+    @ObservationIgnored private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored public let services: Services
 
     public var engineOrder: [EngineID] { PackageCatalog.defaultOrder(for: services.host) }
@@ -116,8 +129,8 @@ public enum RunOrigin: Sendable { case user, background }
     /// Ends the updater's own tasks (a check, a run's end, a poll) when the model goes away: they can outlive it.
     @ObservationIgnored private let updaterStopper = UpdaterStopper()
     /// Brings the main window back, or forward, in front of other apps: only for something the person clicked (the
-    /// menu bar's Open BrewxPort, Show and Update, a notification). The app sets it. A password run nobody clicked
-    /// for uses `presentForPassword` instead.
+    /// menu bar's Open BrewxPort, Show and Update, a notification, an export whose window closed while it gathered).
+    /// The app sets it. A password run nobody clicked for uses `presentForPassword` instead.
     @ObservationIgnored public var openMainWindow: (@MainActor () -> Void)?
     /// Puts the window up for a password run nobody clicked for (Update everything's password part): true only once
     /// BrewxPort is the active app with the main window key, so the sheet gets the keyboard. It never puts the window
@@ -466,10 +479,10 @@ public enum RunOrigin: Sendable { case user, background }
     // MARK: Actions
 
     /// The one entry for actions. Install, Update and Uninstall do nothing when this copy can't run anything
-    /// (`canRun`), while `run.isRunning` or `preparing` (no dialog, no lookup) or while anything modal is up
-    /// (`modalUp`: the uninstall sheet, so the plan it shows never changes under it, and the password sheet,
-    /// open panel, export review and save panel, so nothing starts behind them). Ignore, Skip, Show details and
-    /// Copy name don't start a run and always work.
+    /// (`canRun`), while `busy` (a run, a lookup before one, or an update check's `brew update`: no dialog, no lookup)
+    /// or while anything modal is up (`modalUp`: the uninstall sheet, so the plan it shows never changes under it, and
+    /// the password sheet, open panel, export review and save panel, so nothing starts behind them). Ignore, Skip,
+    /// Show details and Copy name don't start a run and always work.
     ///
     /// On Bundles, Install builds its requests from the preview (`BundlesModel.install`), and Update and Uninstall do
     /// nothing. Uninstall opens the uninstall sheet for the rows the lists know (`UninstallModel.start`). Move to starts
@@ -820,8 +833,31 @@ public enum RunOrigin: Sendable { case user, background }
         perform(.update, on: [row.id])
     }
 
-    /// A run is going, or nanobrew cask routes are being looked up before one.
-    var busy: Bool { run.isRunning || preparing }
+    /// A run is going, nanobrew cask routes are being looked up before one, or an update check's `brew update` is
+    /// going (`refreshingPackageData`), which a run mustn't start under.
+    var busy: Bool { run.isRunning || preparing || refreshingPackageData }
+
+    /// Updates is checking: its list is loading, or an update check's `brew update` is going before it reloads. The
+    /// Updates page shows its spinner and "Checking every engine for updates…", and the menu bar "Checking for
+    /// updates…", while it is.
+    public var checkingForUpdates: Bool { updates.list.loading || refreshingPackageData }
+
+    /// Returns once no run is being prepared (`preparing`), at once when none is. An update check waits on it before
+    /// its `brew update`: the run being prepared starts right after, whatever else is going.
+    func prepared() async {
+        while preparing { await withCheckedContinuation { preparedWaiters.append($0) } }
+    }
+
+    /// Returns once no update check's `brew update` is going (`refreshingPackageData`), at once when none is.
+    func packageDataRefreshed() async {
+        while refreshingPackageData { await withCheckedContinuation { refreshWaiters.append($0) } }
+    }
+
+    private static func resume(_ waiters: inout [CheckedContinuation<Void, Never>]) {
+        let waiting = waiters
+        waiters = []
+        for waiter in waiting { waiter.resume() }
+    }
 
     /// Something modal is up: the password sheet, the uninstall sheet, the open panel, the export review sheet,
     /// the save panel, the move sheet, the setup sheet, the one-time background sheet or the warning before a runtime
@@ -859,8 +895,8 @@ public enum RunOrigin: Sendable { case user, background }
     }
 
     /// The one way a run starts from a page or from background updates: nanobrew cask installs get their routes
-    /// looked up first (`preparing`), then the plan runs. Does nothing when this copy can't run anything, while a run
-    /// or a lookup is going, or while anything modal is up.
+    /// looked up first (`preparing`), then the plan runs. Does nothing when this copy can't run anything, while a run,
+    /// a lookup or an update check's `brew update` is going (`busy`), or while anything modal is up.
     ///
     /// True when a run started, or when the cask lookup it waits for started (the run follows unless another one
     /// started meanwhile). A `.user` request that's left with nothing it may run still shows the panel saying why,
@@ -1204,7 +1240,9 @@ public enum RunOrigin: Sendable { case user, background }
 
     /// Right after an install, Homebrew's own post-install can still hold its lock, and the reload that follows the
     /// run fails with "already locked". When either list did, wait 2 seconds and reload once more (unless another
-    /// run started meanwhile; its end reloads them anyway). Only once: a lock that stays is shown as it is.
+    /// run started meanwhile; its end reloads them anyway). Only once: a lock that stays is shown as it is. Not while
+    /// an update check's `brew update` is going (a check that waited for the run starts one once the lists settle):
+    /// it holds Homebrew's lock too, so the retry waits for it to end, then decides as above.
     private func retryListsAfterHomebrewLock() {
         Task { [weak self] in
             guard let self else { return }
@@ -1212,6 +1250,7 @@ public enum RunOrigin: Sendable { case user, background }
             await self.installed.list.settled()
             guard [self.updates.list, self.installed.list].contains(where: Self.hitHomebrewLock) else { return }
             await self.listLockRetrySleep(.seconds(2))
+            await self.packageDataRefreshed()
             guard !self.run.isRunning else { return }
             self.reloadListsNow()
         }
@@ -1288,6 +1327,11 @@ public enum RunOrigin: Sendable { case user, background }
     /// File > Export Bundle… and Export Brewfile…: gathers the file, then shows what it leaves out (failed engines,
     /// refused names and, for a Brewfile, everything `brew bundle` can't read) for confirmation before the save
     /// panel. When nothing is left out, the save panel comes straight away.
+    ///
+    /// The sheet and the panel are on the main window. When it isn't showing once the file is gathered (it closed
+    /// meanwhile, and BrewxPort stayed in the menu bar), it opens for them (`openMainWindow`): unseen, they'd stay up,
+    /// and every update check would wait for the person (`modalUp`) until they happened to open the window. With no
+    /// way to open it, the export is set aside with a message instead.
     public func export(_ kind: ExportKind) async {
         guard canExport else { return }
         exporting = true
@@ -1313,6 +1357,13 @@ public enum RunOrigin: Sendable { case user, background }
                 ? "BrewxPort stopped the export because a run started. Export again when the run ends."
                 : "BrewxPort stopped the export because another dialog opened. Export again once it's closed."
             return
+        }
+        if !mainWindowShowing {
+            guard let openMainWindow else {
+                exportMessage = "BrewxPort set the export aside because its window closed. Export again to save it."
+                return
+            }
+            openMainWindow()
         }
         if pending.needsReview {
             exportReview = pending

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Homebrew (formulae and casks), driven through `brew` and its `--json=v2` output.
-public struct HomebrewEngine: Engine, TapListing, DependentsListing {
+public struct HomebrewEngine: Engine, TapListing, DependentsListing, PackageDataUpdating {
     public let id: EngineID = .homebrew
     public let capabilities: EngineCapabilities = [.casks, .jsonOutput]
 
@@ -388,6 +388,34 @@ public struct HomebrewEngine: Engine, TapListing, DependentsListing {
         }
         let exe = try requireExecutable()
         return CommandSpec(executable: exe, arguments: ["tap"] + names, needsRoot: false, arch: arch(for: exe))
+    }
+
+    /// `brew update`, as the user: fetches the newest Homebrew, its taps and its package data. BrewxPort keeps
+    /// `HOMEBREW_NO_AUTO_UPDATE` on everywhere else, so this, the first step of every Homebrew update run, and
+    /// `updatePackageData()` before every update check are the only times Homebrew itself and third-party taps are
+    /// refreshed. It may update Homebrew itself, as Homebrew's own auto-update before `brew upgrade` in Terminal does.
+    public func updateCommand() throws -> CommandSpec {
+        let exe = try requireExecutable()
+        return CommandSpec(executable: exe, arguments: ["update"], needsRoot: false, arch: arch(for: exe))
+    }
+
+    /// Runs `brew update` now (the same command as `updateCommand()`), so the `brew outdated` after it sees an update
+    /// that's only in a third-party tap: `HOMEBREW_FORCE_API_AUTO_UPDATE` refreshes only Homebrew's own package data.
+    /// An update check calls it. Homebrew doesn't throttle an explicit `brew update`, so every call fetches.
+    ///
+    /// Returns once `brew update` ran, whatever its exit code. One that exits non-zero has usually merged every tap
+    /// but one (a deleted or private tap, a completion it couldn't link) or found another `brew update` holding the
+    /// lock ("already running"); either way the package data may have changed, so the check reads it again. The same
+    /// when it was stopped part way (`BrewxPortTimeouts.homebrewUpdate` ran out, or its output couldn't be read).
+    /// Throws only when it couldn't start: Homebrew isn't installed (`EngineError`), the runner couldn't launch it, or
+    /// the task was cancelled.
+    public func updatePackageData() async throws {
+        let exe = try requireExecutable()
+        do {
+            _ = try await query(exe, ["update"], options: RunOptions(timeout: BrewxPortTimeouts.homebrewUpdate))
+        } catch CommandRunnerError.timedOut, CommandRunnerError.readFailed {
+            // It ran, and was stopped part way: Homebrew may have changed things before that, as said above.
+        }
     }
 
     // MARK: helpers
