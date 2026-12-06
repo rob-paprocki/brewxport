@@ -8,18 +8,27 @@ public struct NanobrewEngine: Engine, DependentsMapping {
 
     private let runner: CommandRunning
     private let cache: ExecutableCache
+    /// Whether nanobrew's tree (`/opt/nanobrew/prefix`, made by `nb init`) is there. Tests replace it.
+    private let treeExists: @Sendable () -> Bool
     private var executable: URL? { cache.current }
 
     public var executableURL: URL? { executable }
 
-    public init(runner: CommandRunning, executable: URL?) {
-        self.runner = runner
-        self.cache = ExecutableCache(locate: { executable })
+    public static let liveTreeExists: @Sendable () -> Bool = {
+        FileManager.default.fileExists(atPath: (EngineLocator.nanobrewBin as NSString).deletingLastPathComponent)
     }
 
-    public init(runner: CommandRunning, locate: @escaping @Sendable () -> URL?) {
+    public init(runner: CommandRunning, executable: URL?, treeExists: @escaping @Sendable () -> Bool = liveTreeExists) {
+        self.runner = runner
+        self.cache = ExecutableCache(locate: { executable })
+        self.treeExists = treeExists
+    }
+
+    public init(runner: CommandRunning, locate: @escaping @Sendable () -> URL?,
+                treeExists: @escaping @Sendable () -> Bool = liveTreeExists) {
         self.runner = runner
         self.cache = ExecutableCache(locate: locate)
+        self.treeExists = treeExists
     }
 
     // MARK: JSON shape (schema 1)
@@ -60,7 +69,43 @@ public struct NanobrewEngine: Engine, DependentsMapping {
 
     // MARK: detect
 
+    /// nanobrew from Homebrew's tap before `nb init`: `nb help` works, but nothing else does until the tree exists.
+    static let needsInit = "Homebrew installed nanobrew, but it isn't set up yet. Run `sudo nb init` in Terminal, "
+        + "then click Check again."
+
+    /// The oldest nanobrew BrewxPort drives: the first with the `--json` output it reads (`upgradeHint`).
+    static let minimumVersion = "0.1.216"
+
+    /// Whether BrewxPort drives this nanobrew: `minimumVersion` or later.
+    static func isSupported(_ version: String) -> Bool {
+        EcosystemVersion.compare(version, minimumVersion, scheme: .semver) != .orderedAscending
+    }
+
+    /// Why an older nanobrew isn't used, and how to update the copy that was found. Homebrew's tap can trail
+    /// nanobrew's releases, so its copy is told to update once the tap has a new enough one.
+    static func unsupportedReason(_ version: String, fromHomebrew: Bool) -> String {
+        "nanobrew \(version) is too old for BrewxPort, which needs \(minimumVersion) or later. "
+            + (fromHomebrew
+                ? "When nanobrew's Homebrew tap has it, update with brew upgrade nanobrew, then click Check again."
+                : "Update it with nb update, then click Check again.")
+    }
+
+    /// A nanobrew older than `minimumVersion` is `.unsupported` (its page says how to update it, and nothing is listed
+    /// with it), as an old Bun is. `nb` from Homebrew's tap with no tree yet is `.unusable` (`needsInit`). Neither
+    /// offers Set Up, which would add a second nanobrew. In nanobrew's own places, `nb` comes with its tree.
     public func detect() async -> EngineStatus {
+        let status = await helpStatus()
+        guard case .present(let path, let version) = status else { return status }
+        let fromHomebrew = !EngineLocator.nanobrewOwnPaths.contains(path.path)
+        if !Self.isSupported(version) {
+            return .unsupported(path: path, version: version,
+                                reason: Self.unsupportedReason(version, fromHomebrew: fromHomebrew))
+        }
+        if fromHomebrew, !treeExists() { return .unusable(path: path, reason: Self.needsInit) }
+        return status
+    }
+
+    private func helpStatus() async -> EngineStatus {
         await detectStatus(runner: runner, executable: cache.relocate(), arguments: ["help"]) { stdout in
             // nb has no version command. The first line of help is "nanobrew v0.1.216 - The fastest package manager",
             // with ANSI colour codes around the words.

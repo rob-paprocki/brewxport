@@ -256,6 +256,28 @@ extension RunController {
         #expect(ended == 1)    // the lists still reload after a run that ran nothing
     }
 
+    /// Steps the helper's approval held back leave `helperNeedsApproval` set, so the panel offers Open Login Items, and
+    /// the button does what the model wired up. A ready helper, a failed one, or a run with no helper step don't, and
+    /// each run starts clean.
+    @Test func runHeldForApprovalOffersLoginItems() async {
+        let run = Self.controller(FakeRunExecutor())
+        var opened = 0
+        run.onOpenLoginItems = { opened += 1 }
+        #expect(run.start(Self.plan([F.formula("wget"), F.port("curl")]), helper: .requiresApproval))
+        #expect(await waitUntil { !run.isRunning })
+        #expect(run.helperNeedsApproval)
+        run.openLoginItems()
+        #expect(opened == 1)
+        for state: HelperState in [.enabled, .failed("no answer")] {
+            #expect(run.start(Self.plan([F.port("curl")]), helper: state))
+            #expect(await waitUntil { !run.isRunning })
+            #expect(!run.helperNeedsApproval)
+        }
+        #expect(run.start(Self.plan([F.formula("wget")]), helper: .requiresApproval))
+        #expect(await waitUntil { !run.isRunning })
+        #expect(!run.helperNeedsApproval)
+    }
+
     // MARK: Step states
 
     @Test func stepStatesFollowEvents() async {

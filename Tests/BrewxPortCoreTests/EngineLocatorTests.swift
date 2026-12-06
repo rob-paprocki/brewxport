@@ -17,10 +17,56 @@ import Foundation
         #expect(l.candidates(for: .mas, arch: .x86_64) == ["/usr/local/bin/mas", "/opt/homebrew/bin/mas"])
     }
 
+    /// nanobrew's own places first, then Homebrew's bin folders (its tap's `brew install nanobrew`) in Homebrew's order.
     @Test func nanobrewCandidates() {
         let l = EngineLocator()
-        #expect(l.candidates(for: .nanobrew, arch: .arm64) == ["/opt/nanobrew/prefix/bin/nb", "/opt/nb/bin/nb"])
-        #expect(l.candidates(for: .nanobrew, arch: .x86_64) == ["/opt/nanobrew/prefix/bin/nb", "/opt/nb/bin/nb"])
+        #expect(l.candidates(for: .nanobrew, arch: .arm64) == ["/opt/nanobrew/prefix/bin/nb", "/opt/nb/bin/nb",
+                                                                 "/opt/homebrew/bin/nb", "/usr/local/bin/nb"])
+        #expect(l.candidates(for: .nanobrew, arch: .x86_64) == ["/opt/nanobrew/prefix/bin/nb", "/opt/nb/bin/nb",
+                                                                  "/usr/local/bin/nb", "/opt/homebrew/bin/nb"])
+    }
+
+    /// A locator where only `present` paths are executable and `links` says where each Homebrew link leads.
+    private static func locator(_ present: Set<String>, links: [String: String] = [:]) -> EngineLocator {
+        EngineLocator(isExecutable: { present.contains($0) }, resolve: { links[$0] ?? $0 })
+    }
+
+    @Test func homebrewNanobrewIsFoundThroughItsKeg() {
+        let arm = Self.locator(["/opt/homebrew/bin/nb"],
+                               links: ["/opt/homebrew/bin/nb": "/opt/homebrew/Cellar/nanobrew/0.1.215/bin/nb"])
+        #expect(arm.locate(.nanobrew, arch: .arm64)?.path == "/opt/homebrew/bin/nb")
+        let intel = Self.locator(["/usr/local/bin/nb"],
+                                 links: ["/usr/local/bin/nb": "/usr/local/Cellar/nanobrew/0.1.215/bin/nb"])
+        #expect(intel.locate(.nanobrew, arch: .x86_64)?.path == "/usr/local/bin/nb")
+    }
+
+    /// Homebrew's own `nb` formula is a note-taking tool: nanobrew stays not installed instead of unusable.
+    @Test func homebrewsOtherNbIsNotNanobrew() {
+        let notes = Self.locator(["/opt/homebrew/bin/nb"],
+                                 links: ["/opt/homebrew/bin/nb": "/opt/homebrew/Cellar/nb/7.25.6/bin/nb"])
+        #expect(notes.locate(.nanobrew, arch: .arm64) == nil)
+        // A plain file there (no link into a keg) isn't taken for nanobrew either.
+        #expect(Self.locator(["/opt/homebrew/bin/nb"]).locate(.nanobrew, arch: .arm64) == nil)
+        // nanobrew's own place wins over Homebrew's, and is taken without looking at links.
+        let both = Self.locator([EngineLocator.nanobrewPath, "/opt/homebrew/bin/nb"],
+                                links: ["/opt/homebrew/bin/nb": "/opt/homebrew/Cellar/nanobrew/0.1.215/bin/nb"])
+        #expect(both.locate(.nanobrew, arch: .arm64)?.path == EngineLocator.nanobrewPath)
+        // The other engines are still found by where they are.
+        let brew = Self.locator(["/opt/homebrew/bin/brew"])
+        #expect(brew.locate(.homebrew, arch: .arm64)?.path == "/opt/homebrew/bin/brew")
+    }
+
+    /// nanobrew's packages land in its own tree wherever `nb` came from; every other engine's land beside it.
+    @Test func packageBinFollowsWhereEachEngineInstalls() {
+        #expect(EngineLocator.packageBin(for: .nanobrew, executable: URL(fileURLWithPath: "/opt/homebrew/bin/nb"))
+                == "/opt/nanobrew/prefix/bin")
+        #expect(EngineLocator.packageBin(for: .nanobrew, executable: URL(fileURLWithPath: EngineLocator.nanobrewPath))
+                == "/opt/nanobrew/prefix/bin")
+        #expect(EngineLocator.packageBin(for: .nanobrew, executable: URL(fileURLWithPath: "/opt/nb/bin/nb"))
+                == "/opt/nb/bin")
+        #expect(EngineLocator.packageBin(for: .homebrew, executable: URL(fileURLWithPath: "/usr/local/bin/brew"))
+                == "/usr/local/bin")
+        #expect(EngineLocator.nanobrewBin == "/opt/nanobrew/prefix/bin")
     }
 
     /// The one place the path BrewxPort sets nanobrew up at is spelled; setup, routing and the locator all use it.

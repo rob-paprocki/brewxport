@@ -70,7 +70,8 @@ import BrewxPortCore
         self.list = list
         var dirs: [EngineID: String] = [:]
         for engine in engines where !engine.id.isLanguage {
-            if let url = engine.executableURL { dirs[engine.id] = url.deletingLastPathComponent().path }
+            guard let url = engine.executableURL else { continue }
+            dirs[engine.id] = EngineLocator.packageBin(for: engine.id, executable: url)
         }
         binDirs = dirs
         languageEngines = Dictionary(engines.filter(\.id.isLanguage).map { ($0.id, $0) }) { first, _ in first }

@@ -44,6 +44,23 @@ import Testing
     static let nbRipgrep = package(.nanobrew, .formula, "ripgrep")
     static let jq = package(.homebrew, .formula, "jq")
 
+    /// nanobrew from Homebrew's tap has `nb` in Homebrew's bin folder, but its packages' commands are still in its own
+    /// tree, so that's where "runs first" looks.
+    @Test func homebrewNanobrewsCommandsAreInItsOwnTree() async {
+        let brewNb = NanobrewEngine(runner: P.runner, executable: URL(fileURLWithPath: "/opt/homebrew/bin/nb"))
+        let engines: [any Engine] = P.engines.map { $0.id == .nanobrew ? brewNb : $0 }
+        let files: Set<String> = ["/opt/nanobrew/prefix/bin/figlet", "/opt/local/bin/figlet"]
+        let model = InstalledModel(catalog: Self.catalog([Self.nbFiglet, Self.portFiglet]),
+                                   path: FixedPath(entries: ["/opt/nanobrew/prefix/bin", "/opt/local/bin",
+                                                             "/opt/homebrew/bin"]),
+                                   engines: engines, fileExists: { files.contains($0) },
+                                   list: PackageListState(order: P.order, archFor: { _ in .arm64 }))
+        model.reload()
+        await model.settled()
+        #expect(model.duplicates == ["figlet": [Self.nbFiglet.id, Self.portFiglet.id]])
+        #expect(model.winners["figlet"] == .nanobrew)
+    }
+
     @Test func duplicatesAcrossEngines() async {
         let catalog = Self.catalog([Self.nbFiglet, Self.portFiglet, Self.brewRipgrep, Self.nbRipgrep, Self.jq])
         let model = Self.model(catalog, files: ["/opt/local/bin/figlet", "/opt/nanobrew/prefix/bin/figlet",

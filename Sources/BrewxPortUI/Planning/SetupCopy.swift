@@ -17,7 +17,7 @@ public enum SetupCopy {
     public static let approvalTitle = "Approve BrewxPort's helper"
     public static let approvalText = """
         Setting up a package manager needs BrewxPort's helper. Open Login Items, switch BrewxPort on under \
-        "Allow in the Background", and setup carries on by itself.
+        "Allow in the Background", and setup carries on by itself. If it's already on, switch it off and on again.
         """
 
     public static let failedTitle = "Setup didn't finish"

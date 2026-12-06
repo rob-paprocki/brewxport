@@ -57,7 +57,7 @@ BrewxPort shows a setup screen at launch when none of the four package managers 
   <img alt="BrewxPort's setup screen, with the recommended package manager first" src="docs/images/setup-light.png" width="800">
 </picture>
 
-The recommended one comes first and the others sit below it. Choose Set Up, or Not now to skip it. If BrewxPort's helper still needs your approval, the screen asks for it in System Settings > General > Login Items and then carries on. Later, the Helper row at the bottom of the sidebar shows whether it's ready.
+The recommended one comes first and the others sit below it. Choose Set Up, or Not now to skip it. If BrewxPort's helper still needs your approval, the screen asks for it in System Settings > General > Login Items & Extensions and then carries on. After a reinstall, BrewxPort can look switched on there while macOS still waits; switch it off and on again. Later, the Helper row at the bottom of the sidebar shows whether it's ready.
 
 You can come back later from File > Set Up Package Manager…, from the Set Up button on a missing package manager's Engines page, or from the banner on the Bundles page when a bundle needs one you don't have.
 
@@ -69,6 +69,8 @@ The `.pkg` installer has a checkbox on its Customize step, ticked by default: "S
 | MacPorts | The official installer package on GitHub (about 8 MB) | Its published checksum and Apple's notarization |
 | nanobrew | Its release archive | Both published checksums, then `nb init` runs |
 | `mas` | Homebrew or MacPorts | Installed with that manager's own install command, so its usual checks apply. Through Homebrew it needs no password; through MacPorts it asks for one |
+
+Already have nanobrew from Homebrew (`brew install nanobrew` from nanobrew's own tap)? BrewxPort uses that copy and doesn't offer a second one. Run `sudo nb init` once first if you haven't, as Homebrew's install message says.
 
 MacPorts needs Apple's Command Line Tools. If they're missing, BrewxPort installs them first, which is about 1.3 GB.
 

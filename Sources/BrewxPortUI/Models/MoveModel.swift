@@ -280,7 +280,7 @@ import BrewxPortRun
         return .success(MoveFacts(picked: pickedRow, target: target, dependents: gathered.dependents,
                                   dependencies: gathered.dependencies, requested: gathered.requested,
                                   sourceInstalled: sourceInstalled, onTarget: onTarget, pathEntries: pathEntries,
-                                  targetBin: executable.deletingLastPathComponent().path))
+                                  targetBin: EngineLocator.packageBin(for: target, executable: executable)))
     }
 
     private static func isCommand(_ package: Package) -> Bool {

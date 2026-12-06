@@ -103,6 +103,16 @@ public final class RunController: PasswordPrompting {
             ? "Finished with problems" : "Finished"
     }
 
+    /// True when the helper check left steps out because the helper waits for approval in Login Items. Once the run
+    /// is over, the panel offers Open Login Items under the note (`openLoginItems()`), right where the person reads it.
+    public private(set) var helperNeedsApproval = false
+
+    /// What the panel's Open Login Items does: the model's own Open Login Items (System Settings at Login Items), which
+    /// it refuses during a run.
+    @ObservationIgnored public var onOpenLoginItems: (@MainActor () -> Void)?
+
+    public func openLoginItems() { onOpenLoginItems?() }
+
     /// Which run is current; `addProblem` ignores a report for an earlier one.
     public var runNumber: Int { generation }
 
@@ -173,6 +183,7 @@ public final class RunController: PasswordPrompting {
         cancelRequested = false
         passwordRejected = false
         privilegeProblem = nil
+        helperNeedsApproval = false
         cancelled = false
         generation += 1
         let run = generation
@@ -196,6 +207,7 @@ public final class RunController: PasswordPrompting {
             guard run == generation else { return }
             let (kept, helperNotes) = RunPreflight.filter(runnable, helperState: state, isAdministrator: admin,
                                                           helperUnavailableReason: helperUnavailableReason)
+            helperNeedsApproval = state == .requiresApproval && kept.count < runnable.count
             prepare(kept, plan: plan, notes: adminNotes + helperNotes)
             if cancelRequested {
                 apply(.cancelled)

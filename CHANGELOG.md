@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-06
+
+**Upgrading:** Nothing to do.
+
+### Fixed
+
+- nanobrew installed with Homebrew (`brew install nanobrew` from nanobrew's tap) is recognized now. BrewxPort only looked in nanobrew's own folder before, so it showed nanobrew as not installed and offered to set up a second copy. If that copy still needs `sudo nb init`, nanobrew's page says so. It also says when nanobrew is too old: BrewxPort needs 0.1.216 or later, and nanobrew's Homebrew tap still has 0.1.215.
+- When BrewxPort's helper needs your approval, the run panel now has an Open Login Items button under its note. After a reinstall, BrewxPort can look switched on in Login Items while macOS still waits, so the note now says to switch it off and on again.
+
 ## [0.8.2] - 2026-11-28
 
 **Upgrading:** Nothing to do. BrewxPort now runs `brew update` every time it checks for updates and before every Homebrew update, so Homebrew can update itself even with Notify me. The first check may take a little longer while Homebrew and its taps catch up.

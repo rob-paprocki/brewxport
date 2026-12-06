@@ -27,6 +27,52 @@ private func ref(_ name: String, engine: EngineID = .nanobrew, kind: PackageKind
         #expect(runner.calls == [["help"]])
     }
 
+    /// nanobrew from Homebrew's tap works once `nb init` made its tree; before that it's unusable, with how to finish
+    /// (so Set Up, which only shows for a missing manager, can't add a second nanobrew). nanobrew's own place isn't
+    /// asked about its tree.
+    @Test func homebrewNanobrewNeedsItsTree() async throws {
+        let brewNb = URL(fileURLWithPath: "/opt/homebrew/bin/nb")
+        let help = try fixture("version.txt")
+        let ready = NanobrewEngine(runner: FakeRunner([["help"]: ok(help)]), executable: brewNb, treeExists: { true })
+        #expect(await ready.detect() == .present(path: brewNb, version: "0.1.216"))
+        let notInit = NanobrewEngine(runner: FakeRunner([["help"]: ok(help)]), executable: brewNb,
+                                     treeExists: { false })
+        #expect(await notInit.detect() == .unusable(path: brewNb, reason: NanobrewEngine.needsInit))
+        #expect(NanobrewEngine.needsInit.contains("sudo nb init"))
+        let own = NanobrewEngine(runner: FakeRunner([["help"]: ok(help)]), executable: nb, treeExists: { false })
+        #expect(await own.detect() == .present(path: nb, version: "0.1.216"))
+        // An nb that isn't nanobrew stays unusable for that reason, not for the tree.
+        let other = NanobrewEngine(runner: FakeRunner([["help"]: ok("usage: nb [command]\n")]), executable: brewNb,
+                                   treeExists: { false })
+        let status = await other.detect()
+        #expect(isUnusable(status, at: brewNb))
+        #expect(status != .unusable(path: brewNb, reason: NanobrewEngine.needsInit))
+    }
+
+    /// nanobrew before 0.1.216 has no `--json`: it's too old, with how to update the copy that was found. Homebrew's tap
+    /// shipped 0.1.215 while nanobrew's own releases had 0.1.216.
+    @Test func olderNanobrewIsTooOld() async {
+        let brewNb = URL(fileURLWithPath: "/opt/homebrew/bin/nb")
+        let old = "nanobrew v0.1.215 - The fastest package manager\n"
+        let fromBrew = NanobrewEngine(runner: FakeRunner([["help"]: ok(old)]), executable: brewNb, treeExists: { true })
+        #expect(await fromBrew.detect() == .unsupported(
+            path: brewNb, version: "0.1.215",
+            reason: "nanobrew 0.1.215 is too old for BrewxPort, which needs 0.1.216 or later. When nanobrew's Homebrew "
+                + "tap has it, update with brew upgrade nanobrew, then click Check again."))
+        // Too old comes first, even without a tree: updating is the first thing to do.
+        let noTree = NanobrewEngine(runner: FakeRunner([["help"]: ok(old)]), executable: brewNb, treeExists: { false })
+        if case .unsupported = await noTree.detect() {} else { Issue.record("expected unsupported") }
+        let own = NanobrewEngine(runner: FakeRunner([["help"]: ok(old)]), executable: nb)
+        #expect(await own.detect() == .unsupported(
+            path: nb, version: "0.1.215",
+            reason: "nanobrew 0.1.215 is too old for BrewxPort, which needs 0.1.216 or later. Update it with nb update, "
+                + "then click Check again."))
+        #expect(NanobrewEngine.isSupported("0.1.216"))
+        #expect(NanobrewEngine.isSupported("0.1.300"))
+        #expect(NanobrewEngine.isSupported("0.2.0"))
+        #expect(!NanobrewEngine.isSupported("0.1.99"))
+    }
+
     @Test func detectMissingWithoutExecutable() async {
         let runner = FakeRunner([:])
         #expect(await NanobrewEngine(runner: runner, executable: nil).detect() == .missing)

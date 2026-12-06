@@ -7,7 +7,8 @@ public enum HelperStateDisplay {
         case nil: "Checking BrewxPort's helper…"
         case .notRegistered?: "BrewxPort's helper isn't set up yet."
         case .requiresApproval?:
-            "BrewxPort's helper needs your approval. Turn on BrewxPort in System Settings > General > Login Items."
+            "BrewxPort's helper needs your approval. Turn on BrewxPort in System Settings > General > Login Items & "
+                + "Extensions. If it's already on, turn it off and on again."
         case .enabled?: "BrewxPort's helper is ready."
         case .outdated?: "BrewxPort's helper is out of date. BrewxPort will replace it."
         case .failed(let reason)?: "BrewxPort's helper isn't working: \(reason)"

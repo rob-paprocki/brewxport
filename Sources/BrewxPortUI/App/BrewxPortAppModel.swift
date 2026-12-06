@@ -205,6 +205,7 @@ public enum RunOrigin: Sendable { case user, background }
         // Every run end reloads the lists, a run that ran nothing included (the helper check or the preflight
         // can leave nothing to do, and a refresh asked for during the run must still happen).
         run.onRunEnded = { [weak self] in self?.runEnded() }
+        run.onOpenLoginItems = { [weak self] in self?.openLoginItems() }
         run.onPasswordSheetClosed = { [weak self] in self?.openPendingFile() }
         bundles.connect(self)
         move.connect(self)

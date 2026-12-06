@@ -403,6 +403,14 @@ import BrewxPortRun
         #expect(helper.openCount == 1)
     }
 
+    /// The run panel's Open Login Items is the model's own: it opens System Settings once the run is over.
+    @Test func runPanelOpensLoginItemsThroughTheModel() async {
+        let helper = FakeHelperManager()
+        let model = BrewxPortAppModel(services: F.services(executor: FakeRunExecutor(), helper: helper))
+        model.run.openLoginItems()
+        #expect(helper.openCount == 1)
+    }
+
     // MARK: Quit, Dock and login
 
     @Test func closingWindowKeepsRunningWhenChecksOn() async {

@@ -54,6 +54,9 @@ struct RunPanel: View {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .symbolRenderingMode(.multicolor)
             }
+            if run.helperNeedsApproval, !run.isRunning {
+                Button("Open Login Items", action: run.openLoginItems)
+            }
             if run.passwordRejected {
                 Label("That password didn't work", systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
