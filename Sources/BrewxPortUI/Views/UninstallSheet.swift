@@ -46,7 +46,7 @@ public enum UninstallSheetText {
     /// The password line when any of `steps` (the steps the sheet would run) doesn't run as you: MacPorts, the Mac App
     /// Store and Homebrew casks. The same test the run itself makes before it asks.
     public static func passwordLine(_ steps: [RunStep]) -> String? {
-        steps.contains { RunRouting.route(for: $0) != .user } ? password : nil
+        steps.contains { RunRouting.route(for: $0).needsPassword } ? password : nil
     }
 
     public static let needsAdministrator = "Removing these needs an administrator account."

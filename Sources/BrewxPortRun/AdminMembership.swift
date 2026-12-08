@@ -32,11 +32,13 @@ public enum AdminMembership {
     public enum RootAction: Sendable {
         case setUp
         case runPort
+        case replaceApp
 
         var message: String {
             switch self {
             case .setUp: "Only an administrator can set up package managers."
             case .runPort: "Only an administrator can run MacPorts commands with BrewxPort."
+            case .replaceApp: "Only an administrator can update BrewxPort."
             }
         }
     }

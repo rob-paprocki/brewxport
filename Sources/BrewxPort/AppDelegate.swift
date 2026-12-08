@@ -1,4 +1,5 @@
 import AppKit
+import BrewxPortCore
 import BrewxPortUI
 import os
 import SwiftUI
@@ -55,7 +56,14 @@ private let launchLog = Logger(subsystem: "com.brewxport.app", category: "launch
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Read first: the launch's Apple event is current only during this call (it's still nil in `main` and in
         // `applicationWillFinishLaunching`).
-        let atLogin = LaunchMode.isLoginItemLaunch(NSAppleEventManager.shared().currentAppleEvent)
+        let afterUpdate = LaunchMode.afterUpdate(CommandLine.arguments)
+        // A restart after an update without its window is handled like a login launch: nobody just opened it.
+        let atLogin = afterUpdate == .quiet
+            || LaunchMode.isLoginItemLaunch(NSAppleEventManager.shared().currentAppleEvent)
+        if afterUpdate != nil, let model {
+            let version = BundleFile.appVersion(Bundle.main.infoDictionary)
+            model.services.store.set(Data(version.utf8), forKey: LaunchMode.updatedToVersionKey)
+        }
         model?.start()
         demoDidFinishLaunching()
         guard let model else { return }
@@ -145,11 +153,12 @@ private let launchLog = Logger(subsystem: "com.brewxport.app", category: "launch
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let run = model?.run, run.quitDecision() == .confirm else { return .terminateNow }
+        let text = SelfUpdateCopy.quitAlert(selfUpdateRunning: run.selfUpdateRunning)
         let alert = NSAlert()
-        alert.messageText = "A run is in progress"
-        alert.informativeText = "Quitting now stops the step that's running and skips the rest."
-        alert.addButton(withTitle: "Cancel the run and quit")
-        alert.addButton(withTitle: "Keep running")
+        alert.messageText = text.message
+        alert.informativeText = text.detail
+        alert.addButton(withTitle: text.quit)
+        alert.addButton(withTitle: text.keep)
         guard alert.runModal() == .alertFirstButtonReturn else {
             MainWindow.reopenIfClosed()
             return .terminateCancel

@@ -9,21 +9,6 @@ let helperLog = Logger(subsystem: "com.brewxport.helper", category: "helper")
 /// The only environment `port` gets as root.
 let portEnvironment = ["PATH": "/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"]
 
-/// One root run at a time across every connection. A second request is refused, not queued.
-final class RunGate: Sendable {
-    private let busy = Mutex(false)
-
-    func tryEnter() -> Bool {
-        busy.withLock { busy in
-            if busy { return false }
-            busy = true
-            return true
-        }
-    }
-
-    func leave() { busy.withLock { $0 = false } }
-}
-
 /// The app's exported `BrewxPortHelperClientProtocol` proxy. NSXPC proxies can be messaged from any thread.
 struct ClientSink: @unchecked Sendable {
     let proxy: BrewxPortHelperClientProtocol
@@ -47,16 +32,49 @@ final class HelperService: NSObject, BrewxPortHelperProtocol, Sendable {
     private let peer: pid_t
     /// The connection's effective uid: who setup installs for. Never taken from the request.
     private let requester: uid_t
+    /// The client's audit token, read when the connection was accepted (`HelperClient.auditToken`). Nil refuses
+    /// `replaceApp`.
+    private let clientToken: Data?
     private let rightReady: Bool
     private let gate: RunGate
+    /// Ends the process shortly after a `restart` reply has gone out (main.swift).
+    private let exitForRestart: @Sendable () -> Void
+    /// Shared by every connection: counts the calls in flight, so a helper whose program file was replaced exits only
+    /// once none is left (R19).
+    private let lifecycle: HelperLifecycle
     private let state: Mutex<State>
 
-    init(peer: pid_t, requester: uid_t, rightReady: Bool, gate: RunGate, sink: ClientSink?) {
+    init(peer: pid_t, requester: uid_t, clientToken: Data?, rightReady: Bool, gate: RunGate, sink: ClientSink?,
+         lifecycle: HelperLifecycle, exitForRestart: @escaping @Sendable () -> Void) {
         self.peer = peer
         self.requester = requester
+        self.clientToken = clientToken
         self.rightReady = rightReady
         self.gate = gate
+        self.lifecycle = lifecycle
+        self.exitForRestart = exitForRestart
         self.state = Mutex(State(sink: sink))
+    }
+
+    /// `reply`, counted as a call in flight until it has gone out, every refusal included. Nil while the helper waits
+    /// to exit: the call is refused with `HelperLifecycle.leavingMessage` instead, so it starts no new work.
+    private func tracked(_ reply: @escaping @Sendable (Int32, String?) -> Void)
+        -> (@Sendable (Int32, String?) -> Void)? {
+        guard lifecycle.callBegan() else {
+            helperLog.notice("pid \(self.peer): refused, the helper is exiting because its program file changed")
+            return nil
+        }
+        let lifecycle = self.lifecycle
+        let replied = Mutex(false)
+        return { code, text in
+            reply(code, text)
+            // NSXPC calls a reply once; ending the call twice would let the helper exit under another one.
+            let first = replied.withLock { done -> Bool in
+                defer { done = true }
+                return !done
+            }
+            if first { lifecycle.callEnded() }
+        }
     }
 
     func version(reply: @escaping @Sendable (Int) -> Void) {
@@ -64,6 +82,7 @@ final class HelperService: NSObject, BrewxPortHelperProtocol, Sendable {
     }
 
     func runPort(authorization: Data, arguments: [String], reply: @escaping @Sendable (Int32, String?) -> Void) {
+        guard let reply = tracked(reply) else { return reply(-1, HelperLifecycle.leavingMessage) }
         // Defense in depth: the app already refuses standard users, but the helper's right accepts any admin's
         // password, so check the requester here, before the authorization or the arguments are looked at.
         if let refusal = AdminMembership.refusal(uid: requester, for: .runPort) {
@@ -99,6 +118,7 @@ final class HelperService: NSObject, BrewxPortHelperProtocol, Sendable {
     }
 
     func setUpEngine(authorization: Data, target: String, reply: @escaping @Sendable (Int32, String?) -> Void) {
+        guard let reply = tracked(reply) else { return reply(-1, HelperLifecycle.leavingMessage) }
         guard gate.tryEnter() else {
             helperLog.notice("pid \(self.peer): setup refused, another run is in progress")
             reply(-1, "BrewxPort's helper is busy with another run. Try again when it finishes.")
@@ -150,6 +170,67 @@ final class HelperService: NSObject, BrewxPortHelperProtocol, Sendable {
             return s.invalidated
         }
         if cancelNow { task.cancel() }
+    }
+
+    /// Admission (administrator, gate, authorization) here; every check on the version, the asking app and the
+    /// release, the download and the swap in `HelperAppReplacer`. The asking app's path comes from the audit token
+    /// read when the connection was accepted, and the test feed from the requester's own preferences. The swap
+    /// replaces the helper's own program file too, so after one the helper exits once the reply is out (R19); the
+    /// relaunched app reaches the new binary.
+    func replaceApp(authorization: Data, version: String, reply: @escaping @Sendable (Int32, String?) -> Void) {
+        guard let reply = tracked(reply) else { return reply(-1, HelperLifecycle.leavingMessage) }
+        if let refusal = HelperAdmission.admit(uid: requester, for: .replaceApp, gate: gate,
+                                               authorize: { authorizationRefusal(authorization) }) {
+            helperLog.error("pid \(self.peer): update refused: \(refusal, privacy: .public)")
+            reply(-1, refusal)
+            return
+        }
+        guard let userName = Self.userName(of: requester) else {
+            gate.leave()
+            helperLog.error("pid \(self.peer): update refused, no account for uid \(self.requester)")
+            reply(-1, "BrewxPort's helper couldn't find your user account.")
+            return
+        }
+        let client = clientToken.flatMap(HelperClient.bundlePath(auditToken:))
+        helperLog.notice("""
+            pid \(self.peer): updating \(client ?? "(unknown client)", privacy: .public) to \
+            \(version.prefix(40), privacy: .public) for uid \(self.requester)
+            """)
+        let task = Task { [self] in
+            let send: @Sendable (OutputEvent) -> Void = { [self] event in state.withLock { $0.sink }?.send(event) }
+            let replacer = HelperAppReplacer.live(userName: userName, onOutput: send)
+            var failure: String?
+            do throws(SelfUpdateError) {
+                try await replacer.replace(version: version, client: client) { send(.stdout($0)) }
+            } catch {
+                failure = error.message
+            }
+            gate.leave()
+            helperLog.notice("pid \(self.peer): update finished: \(failure ?? "replaced", privacy: .public)")
+            if failure == nil, case .refuse(let reason) = lifecycle.check() {
+                helperLog.notice("pid \(self.peer): \(reason.rawValue, privacy: .public); exiting after this reply")
+            }
+            reply(failure == nil ? 0 : -1, failure)
+        }
+        let cancelNow = state.withLock { s in
+            s.run = task
+            return s.invalidated
+        }
+        if cancelNow { task.cancel() }
+    }
+
+    /// No authorization: it changes nothing but which binary answers the next request, and the connection's
+    /// code-signing requirement still applies. It takes the run gate and never gives it back, so it can't cut a root
+    /// run short (it answers false then) and no run can start before the process exits.
+    func restart(reply: @escaping @Sendable (Bool) -> Void) {
+        guard gate.tryEnter() else {
+            helperLog.notice("pid \(self.peer): restart refused, a run is in progress")
+            reply(false)
+            return
+        }
+        helperLog.notice("pid \(self.peer): restarting for uid \(self.requester)")
+        reply(true)
+        exitForRestart()
     }
 
     /// The account name for `uid`, from the user database (`getpwuid_r`).
@@ -232,14 +313,25 @@ final class ListenerDelegate: NSObject, NSXPCListenerDelegate, Sendable {
     private let requirement: String?
     private let rightReady: Bool
     private let gate = RunGate()
+    private let lifecycle: HelperLifecycle
+    private let exitForRestart: @Sendable () -> Void
 
-    init(requirement: String?, rightReady: Bool) {
+    init(requirement: String?, rightReady: Bool, lifecycle: HelperLifecycle,
+         exitForRestart: @escaping @Sendable () -> Void) {
         self.requirement = requirement
         self.rightReady = rightReady
+        self.lifecycle = lifecycle
+        self.exitForRestart = exitForRestart
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         let pid = connection.processIdentifier
+        // R19: a helper whose program file was replaced can't be validated by the app, so it makes way. The app
+        // sees the refusal as a dropped connection and asks again; launchd then starts the new binary.
+        if case .refuse(let reason) = lifecycle.check() {
+            helperLog.notice("refused pid \(pid): \(reason.rawValue, privacy: .public); exiting once nothing runs")
+            return false
+        }
         guard let requirement else {
             helperLog.error("refused pid \(pid): no usable \(brewxPortClientRequirementKey, privacy: .public) in Info.plist")
             return false
@@ -251,7 +343,11 @@ final class ListenerDelegate: NSObject, NSXPCListenerDelegate, Sendable {
         let proxy = connection.remoteObjectProxyWithErrorHandler { error in
             helperLog.error("pid \(pid): client proxy error: \(error.localizedDescription, privacy: .public)")
         } as? BrewxPortHelperClientProtocol
-        let service = HelperService(peer: pid, requester: connection.effectiveUserIdentifier, rightReady: rightReady, gate: gate, sink: proxy.map(ClientSink.init))
+        let token = HelperClient.auditToken(of: connection)
+        if token == nil { helperLog.error("pid \(pid): no audit token; BrewxPort updates are refused") }
+        let service = HelperService(peer: pid, requester: connection.effectiveUserIdentifier, clientToken: token,
+                                    rightReady: rightReady, gate: gate, sink: proxy.map(ClientSink.init),
+                                    lifecycle: lifecycle, exitForRestart: exitForRestart)
         connection.exportedObject = service
         connection.invalidationHandler = { [weak service] in service?.connectionInvalidated() }
         connection.interruptionHandler = { [weak service] in service?.connectionInvalidated() }

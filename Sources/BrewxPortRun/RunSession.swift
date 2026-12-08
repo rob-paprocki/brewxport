@@ -23,6 +23,15 @@ public protocol HelperConnecting: Sendable {
     /// `HelperError.notAuthorized` rules as `runPort`.
     func setUpEngine(authorization: Data, target: SetupTarget,
                      onOutput: @escaping @Sendable (OutputEvent) -> Void) async throws -> Int32
+    /// Has the helper replace the root-owned `/Applications/BrewxPort.app` with the latest release, `version`.
+    /// Same authorization, cancellation and `HelperError.notAuthorized` rules as `runPort`. Any other refusal or
+    /// failure comes back as `(-1, text)` rather than a throw, so the run can show the helper's reason.
+    func replaceApp(version: String, authorization: Data,
+                    onOutput: @escaping @Sendable (OutputEvent) -> Void) async throws -> (Int32, String?)
+    /// Asks a helper older than the app (version 3 on) to restart onto the bundled binary, and returns once the old
+    /// one is gone or a short wait is over. False when it turned the request down (a root run is going) or couldn't
+    /// be reached. Never asks the version first: it's for a helper the app already knows is out of date.
+    func restartHelper() async -> Bool
     /// Frees the authorization and destroys its rights. Idempotent, and a no-op when nothing is held. Called at
     /// the end of every run, including a cancelled one, so it must not give up because its task is cancelled.
     func endAuthorization() async
@@ -82,7 +91,12 @@ typealias AskpassServerFactory = @Sendable (_ secret: SecretBuffer, _ askpassPat
 ///    (`ConfirmationCheck`: Mint's list shows the change), with the check's reason. Every output line of a language
 ///    engine's step, a confirmation's included, loses URL credentials (`CredentialScrubber`) before an event carries
 ///    it; the system engines' output is passed on as it came.
-/// 4. On every exit (done, rejected, cancelled) it wipes the password, stops the askpass server and calls
+/// 4. BrewxPort's own update (`RunStep.selfUpdate`) launches nothing: a copy the person owns is installed in this
+///    process by `selfUpdater` (no password; an update staged ahead is only swapped in), a root-owned one by the
+///    helper's `replaceApp`. Once started, a cancel
+///    waits for it to end. Once it has finished with 0 the new copy is in place and BrewxPort restarts straight after,
+///    so no later step runs, cancelled or not.
+/// 5. On every exit (done, rejected, cancelled) it wipes the password, stops the askpass server and calls
 ///    `helper.endAuthorization()`, then emits `.done`.
 ///
 /// Cancelling, through `cancel()` or by dropping the stream (cancelling the task that iterates it), kills the
@@ -98,6 +112,8 @@ public final class RunSession: Sendable {
     static let passwordReason = "BrewxPort needs an administrator password to install these updates."
     /// The step's reason when its confirmation (`CommandSpec.confirmation`) failed without saying why.
     static let unconfirmed = "The command finished, but BrewxPort couldn't confirm that it worked."
+    /// A self-update step's reason when this session has no installer (the demo, a test).
+    static let cantSelfUpdate = "This copy of BrewxPort can't update itself."
 
     private let runner: any CommandRunning
     private let helper: any HelperConnecting
@@ -107,17 +123,20 @@ public final class RunSession: Sendable {
     private let baseEnvironment: [String: String]
     private let makeAskpassServer: AskpassServerFactory
     private let isAdministrator: AdminCheck
+    private let selfUpdater: (any SelfUpdateInstalling)?
     private let runs = Mutex<[UUID: Task<Void, Never>]>([:])
 
     /// `askpassPath` is the bundled `brewxport-askpass`. `askpassRequirement` is the code-signing requirement it must
     /// satisfy (`CodeIdentity.requirement(identifier: CodeIdentity.askpassIdentifier, team:)`); the app always
-    /// passes one. Nil skips that check.
+    /// passes one. Nil skips that check. `selfUpdater` installs BrewxPort's own update for a copy the person owns;
+    /// without one that step fails.
     public convenience init(runner: CommandRunning, helper: HelperConnecting, passwords: PasswordProviding,
-                            askpassPath: String, askpassRequirement: String?) {
+                            askpassPath: String, askpassRequirement: String?,
+                            selfUpdater: (any SelfUpdateInstalling)? = nil) {
         self.init(runner: runner, helper: helper, passwords: passwords, askpassPath: askpassPath,
                   host: .current, baseEnvironment: ProcessRunner.baseEnvironment,
                   isAdministrator: AdminMembership.currentUserIsAdmin,
-                  askpassRequirement: askpassRequirement)
+                  askpassRequirement: askpassRequirement, selfUpdater: selfUpdater)
     }
 
     /// `host` and `makeAskpassServer` exist for tests. `baseEnvironment` must be the runner's own base
@@ -127,8 +146,10 @@ public final class RunSession: Sendable {
     /// default so no test depends on the account that runs it.
     init(runner: CommandRunning, helper: HelperConnecting, passwords: PasswordProviding, askpassPath: String,
          host: Arch, baseEnvironment: [String: String], isAdministrator: @escaping AdminCheck,
-         askpassRequirement: String? = nil, makeAskpassServer: AskpassServerFactory? = nil) {
+         askpassRequirement: String? = nil, selfUpdater: (any SelfUpdateInstalling)? = nil,
+         makeAskpassServer: AskpassServerFactory? = nil) {
         self.isAdministrator = isAdministrator
+        self.selfUpdater = selfUpdater
         self.runner = runner
         self.helper = helper
         self.passwords = passwords
@@ -215,7 +236,7 @@ public final class RunSession: Sendable {
     private func perform(_ steps: [RunStep], reason: String, verify: @escaping InstalledVerifier,
                          _ state: inout State, _ emit: @escaping @Sendable (RunEvent) -> Void) async -> Ending {
         let routes = steps.map(RunRouting.route(for:))
-        if routes.contains(where: { $0 != .user }) {
+        if routes.contains(where: \.needsPassword) {
             // Checked before prompting: authd can't tell a standard user's right password from a wrong one.
             if isAdministrator() == false { return .unavailable(Self.notAnAdministrator) }
             if let early = await acquireAndVerify(routes, reason: reason, &state, emit) { return early }
@@ -264,6 +285,8 @@ public final class RunSession: Sendable {
                 if let group = step.gateGroup { failedGroups.insert(group) }
             }
             if step.verifyInstalled != nil { checksPassed = code == 0 && checksPassed != false }
+            // The new BrewxPort is in place: it restarts now, never after more work.
+            if step.selfUpdate != nil, code == 0 { return .done }
         }
         return .done
     }
@@ -294,7 +317,7 @@ public final class RunSession: Sendable {
         state.secret = secret
         if Task.isCancelled { return .cancelled }
 
-        if routes.contains(where: { $0 == .helper || $0 == .helperSetup }) {
+        if routes.contains(where: { $0 == .helper || $0 == .helperSetup || $0 == .helperSelfUpdate }) {
             do {
                 state.authorization = try await helper.authorize(secret)
             } catch HelperError.notAuthorized {
@@ -436,6 +459,58 @@ public final class RunSession: Sendable {
                 state.authorization = fresh
                 return try await helper.setUpEngine(authorization: fresh, target: target, onOutput: onOutput)
             }
+        case .selfUpdateUser:
+            guard let update = step.selfUpdate else { throw StepFailure(message: "This step has no update.") }
+            guard let selfUpdater else { throw StepFailure(message: Self.cantSelfUpdate) }
+            // An automatic update prepared ahead (ruling R16) is only swapped in, and only as the step's own version.
+            if let staged = update.staged, staged.version != update.offer.version {
+                throw StepFailure(message: "The prepared update isn't the one this step installs.")
+            }
+            // Its own task, so a cancel waits for it (see `uninterrupted`).
+            let failure = await Self.uninterrupted { () -> SelfUpdateError? in
+                do throws(SelfUpdateError) {
+                    if let staged = update.staged {
+                        try await selfUpdater.swap(staged) { onOutput(.stdout($0)) }
+                    } else {
+                        try await selfUpdater.install(update.offer) { onOutput(.stdout($0)) }
+                    }
+                    return nil
+                } catch {
+                    return error
+                }
+            }
+            if let failure { throw StepFailure(message: failure.message) }
+            return 0
+        case .helperSelfUpdate:
+            guard let update = step.selfUpdate else { throw StepFailure(message: "This step has no update.") }
+            guard let authorization = state.authorization, let secret = state.secret else {
+                throw StepFailure(message: state.helperFailure ?? "BrewxPort's helper isn't available.")
+            }
+            let (helper, version) = (helper, update.offer.version)
+            let result = await Self.uninterrupted { () -> Result<(Int32, String?, Data?), Error> in
+                do {
+                    let reply = try await helper.replaceApp(version: version, authorization: authorization,
+                                                            onOutput: onOutput)
+                    return .success((reply.0, reply.1, nil))
+                } catch HelperError.notAuthorized {
+                    // As for setup: the right ran out, so authorize again with the held password, once.
+                    do {
+                        let fresh = try await helper.authorize(secret)
+                        let reply = try await helper.replaceApp(version: version, authorization: fresh,
+                                                                onOutput: onOutput)
+                        return .success((reply.0, reply.1, fresh))
+                    } catch {
+                        return .failure(error)
+                    }
+                } catch {
+                    return .failure(error)
+                }
+            }
+            let (code, text, fresh) = try result.get()
+            if let fresh { state.authorization = fresh }
+            // The helper's own reason for a refusal or a swap that failed.
+            if code != 0, let text { onOutput(.stderr(text)) }
+            return code
         case .helper:
             guard let authorization = state.authorization, let secret = state.secret else {
                 throw StepFailure(message: state.helperFailure ?? "BrewxPort's helper isn't available.")
@@ -475,6 +550,16 @@ public final class RunSession: Sendable {
             names.append(name)
         }
         return names == [String(package)] ? names : nil
+    }
+
+    /// Runs a started self-update step in a task of its own, which the run's cancel doesn't reach: stopping it part
+    /// way could leave a swapped app that never restarts, or a download thrown away for nothing. A cancel pressed
+    /// meanwhile takes effect once it has ended (the loop checks before the next step), and an update that worked
+    /// still ends the run with its restart.
+    private static func uninterrupted<Value: Sendable>(
+        _ work: @escaping @Sendable () async -> Value
+    ) async -> Value {
+        await Task { await work() }.value
     }
 
     private func askpassEnvironment(_ server: any AskpassServing) -> [String: String] {

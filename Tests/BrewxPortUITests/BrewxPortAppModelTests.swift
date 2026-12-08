@@ -14,7 +14,7 @@ import BrewxPortRun
         func resolve() async -> ResolvedPath { ResolvedPath(entries: ["/usr/bin", "/bin"], source: .systemDefault) }
     }
 
-    static func services(catalog: FakeCatalog = FakeCatalog(), executor: FakeRunExecutor? = FakeRunExecutor(),
+    static func services(catalog: FakeCatalog = FakeCatalog(), executor: (any RunExecuting)? = FakeRunExecutor(),
                          helper: FakeHelperManager? = nil, isDemo: Bool = false, host: Arch = .arm64,
                          setupProblem: String? = nil, isAdministrator: Bool? = true,
                          hostInfo: HostInfo = HostInfo(appleSilicon: true, macOSMajor: 15), cltPresent: Bool = true,
@@ -23,8 +23,11 @@ import BrewxPortRun
                          engines: [any Engine] = PlanFixtures.engines, path: any PathResolving = NoPath(),
                          shellPath: ShellPathEditor? = nil, scheduler: FakeScheduler = FakeScheduler(),
                          notifier: FakeNotifier = FakeNotifier(), loginItem: FakeLoginItem = FakeLoginItem(),
-                         conditions: FakeConditions = FakeConditions(),
-                         fileExists: @escaping @Sendable (String) -> Bool = { _ in true }) -> Services {
+                         conditions: FakeConditions = FakeConditions(), relauncher: FakeRelauncher? = nil,
+                         fileExists: @escaping @Sendable (String) -> Bool = { _ in true },
+                         selfUpdates: FakeSelfUpdates? = nil,
+                         selfUpdateLocation: SelfUpdateLocation = .userOwned(selfUpdateApp),
+                         canSelfUpdate: Bool = false, selfUpdateInstaller: FakeSelfUpdateInstaller? = nil) -> Services {
         // The model loads Installed and Updates on its own; a test that doesn't script them gets empty lists.
         catalog.scriptEmpty(.installed)
         catalog.scriptEmpty(.outdated)
@@ -33,8 +36,13 @@ import BrewxPortRun
                  path: path, fileExists: fileExists, host: host, hostInfo: hostInfo,
                  cltPresent: { cltPresent }, receipts: receipts, setupProblem: setupProblem, isDemo: isDemo,
                  scheduler: scheduler, notifier: notifier, loginItem: loginItem, conditions: conditions,
-                 shellPath: shellPath)
+                 shellPath: shellPath, relauncher: relauncher, selfUpdates: selfUpdates,
+                 selfUpdateLocation: { selfUpdateLocation }, canSelfUpdate: canSelfUpdate,
+                 selfUpdateInstaller: selfUpdateInstaller)
     }
+
+    /// Where the tests' BrewxPort runs from.
+    static let selfUpdateApp = URL(fileURLWithPath: "/Applications/BrewxPort.app")
 
     static func package(_ engine: EngineID, _ kind: PackageKind, _ name: String,
                         installed: String? = nil) -> Package {
@@ -210,14 +218,23 @@ import BrewxPortRun
         #expect(model.helperState == nil)
     }
 
-    @Test func checkAgainUsesRefresh() async {
-        let helper = FakeHelperManager(refresh: [.requiresApproval], ensure: [.requiresApproval])
+    /// Check again runs `ensureRegistered` (ruling R20): it may register a helper that isn't registered, as after the
+    /// person's Login Items switch, and never unregisters. A standard account only reads, as at launch.
+    @Test func checkAgainEnsuresForAnAdministrator() async {
+        let helper = FakeHelperManager(refresh: [.notRegistered], ensure: [.requiresApproval])
         let model = BrewxPortAppModel(services: F.services(helper: helper))
         model.checkHelper()
         #expect(await waitUntil { model.helperState == .requiresApproval && !model.checkingHelper })
-        #expect(helper.refreshCount == 1)
-        #expect(helper.ensureCount == 0)
+        #expect(helper.ensureCount == 1)
+        #expect(helper.refreshCount == 0)
         #expect(helper.reinstallCount == 0)
+
+        let standard = FakeHelperManager(refresh: [.notRegistered], ensure: [.enabled])
+        let standardModel = BrewxPortAppModel(services: F.services(helper: standard, isAdministrator: false))
+        standardModel.checkHelper()
+        #expect(await waitUntil { standardModel.helperState == .notRegistered && !standardModel.checkingHelper })
+        #expect(standard.refreshCount == 1)
+        #expect(standard.ensureCount == 0)
     }
 
     @Test func uninstallAsksBeforeRunning() async {
@@ -356,6 +373,7 @@ import BrewxPortRun
         model.reinstallHelper()
         try? await Task.sleep(for: .milliseconds(50))
         #expect(helper.refreshCount == 0)
+        #expect(helper.ensureCount == 0)
         #expect(helper.reinstallCount == 0)
         model.run.cancel()
         #expect(await waitUntil { !model.run.isRunning })
@@ -372,6 +390,7 @@ import BrewxPortRun
         try? await Task.sleep(for: .milliseconds(50))
         #expect(helper.reinstallCount == 0)
         #expect(helper.refreshCount == 0)
+        #expect(helper.ensureCount == 1)
         helper.releaseEnsure()
         #expect(await waitUntil { !model.checkingHelper && model.helperState == .requiresApproval })
         #expect(helper.reinstallCount == 0)
@@ -644,6 +663,92 @@ import BrewxPortRun
         #expect(reopenAtEnd == [false, true, false, true])
         #expect(model.lastRunOrigin == .user)
         #expect(executor.runs.count == 4)
+    }
+
+    @Test func relaunchOnlyAfterSuccess() async {
+        let app = URL(fileURLWithPath: "/Applications/BrewxPort.app")
+        let update = PlanFixtures.selfUpdate(systemOwned: false)
+        /// Runs `steps` to `events`. Returns each relaunch's window flag, for each quit whether a run was still going
+        /// (the quit alert would show), how many run-ended observers ran, and the notices posted.
+        func outcome(_ events: [RunEvent], steps: [RunStep]? = nil, origin: RunOrigin = .user, window: Bool = false,
+                     relauncher: FakeRelauncher? = FakeRelauncher())
+            async -> (windows: [Bool], quits: [Bool], observed: Int, notices: [FakeNotifier.Post]) {
+            let executor = FakeRunExecutor(events: events)
+            let notifier = FakeNotifier()
+            let model = BrewxPortAppModel(services: F.services(executor: executor, notifier: notifier,
+                                                               relauncher: relauncher))
+            model.appBundle = app
+            model.mainWindowShowing = window
+            model.quitNoticePause = { _ in }
+            var quits: [Bool] = []
+            model.terminate = { quits.append($0.run.isRunning) }
+            var observed = 0
+            model.addRunEndedObserver { observed += 1 }
+            let plan = ActionPlan(steps: steps ?? [update], problems: [], notes: [], reason: "x")
+            #expect(model.start(plan, origin: origin))
+            #expect(await waitUntil { !model.run.isRunning })
+            // A relaunch that had to fall back quits a moment later.
+            if relauncher?.calls.isEmpty == false { #expect(await waitUntil { !quits.isEmpty }) }
+            #expect(relauncher?.calls.allSatisfy { $0.app == app } ?? true)
+            #expect(relauncher?.opens.allSatisfy { $0.app == app } ?? true)
+            return (relauncher?.calls.map(\.openWindow) ?? [], quits, observed, notifier.posts)
+        }
+        let worked: [RunEvent] = [.started(0), .finished(0, 0), .done]
+
+        // The person's own run: back with the window, and quit the usual way with no run going. Nothing else
+        // happens at the run's end (the window doesn't come back first).
+        let clicked = await outcome(worked)
+        #expect(clicked.windows == [true])
+        #expect(clicked.quits == [false])
+        #expect(clicked.observed == 0)
+        #expect(clicked.notices.isEmpty)
+        // Cancel was pressed, but the swap had already worked: it still restarts.
+        #expect(await outcome([.started(0), .finished(0, 0), .cancelled, .done]).quits == [false])
+        // A background run with the window closed comes back in the menu bar only; with it open, with the window.
+        #expect(await outcome(worked, origin: .background).windows == [false])
+        #expect(await outcome(worked, origin: .background, window: true).windows == [true])
+
+        // A failed, skipped or stopped update, or a run without one: BrewxPort carries on.
+        for events: [RunEvent] in [[.started(0), .finished(0, -1), .done], [.done], [.started(0), .cancelled, .done]] {
+            let ended = await outcome(events)
+            #expect(ended.windows.isEmpty && ended.quits.isEmpty && ended.observed == 1)
+        }
+        let other = await outcome(worked, steps: [PlanFixtures.formula()])
+        #expect(other.windows.isEmpty && other.quits.isEmpty)
+        // No relauncher (tests, the demo): it never quits.
+        let none = await outcome(worked, relauncher: nil)
+        #expect(none.quits.isEmpty && none.observed == 1)
+
+        // The relaunch couldn't start: a new copy is opened at once instead, with the same window flag, and this one
+        // quits. The old code never goes on running from the new bundle.
+        let broken = FakeRelauncher()
+        broken.error = CocoaError(.featureUnsupported)
+        let fallback = await outcome(worked, origin: .background, relauncher: broken)
+        #expect(broken.opens.map(\.openWindow) == [false])
+        #expect(fallback.quits == [false])
+        #expect(fallback.observed == 0)
+        #expect(fallback.notices.isEmpty)
+        // Neither could open it: a notice says to open it again, and it still quits.
+        let stuck = FakeRelauncher()
+        stuck.error = CocoaError(.featureUnsupported)
+        stuck.openError = CocoaError(.fileNoSuchFile)
+        let noticed = await outcome(worked, relauncher: stuck)
+        #expect(stuck.opens.map(\.openWindow) == [true])
+        #expect(noticed.quits == [false])
+        #expect(noticed.observed == 0)
+        #expect(noticed.notices == [FakeNotifier.Post(id: BrewxPortAppModel.relaunchNoticeID,
+                                                      title: "BrewxPort was updated", body: "Open it again to finish.",
+                                                      target: .updates)])
+    }
+
+    @Test func keepingRuntimesLeavesSelfUpdateAlone() {
+        let model = BrewxPortAppModel(services: F.services())
+        model.keptRuntimesPending = true
+        let update = PlanFixtures.selfUpdate(systemOwned: false)
+        let kept = model.keepingRuntimes(ActionPlan(steps: [PlanFixtures.formula(), update], problems: [], notes: [],
+                                                    reason: "x"))
+        #expect(kept.steps.map { $0.userEnvironment["HOMEBREW_NO_AUTOREMOVE"] } == ["1", nil])
+        #expect(kept.steps[1] == update)
     }
 
     @Test func installRequestsReportsWhetherARunStarted() async {
@@ -1472,6 +1577,102 @@ import BrewxPortRun
             #expect(helper.ensureCount == 1)
             #expect(helper.reinstallCount == 0)
         }
+    }
+
+    /// Coming back from System Settings, where the person switched BrewxPort off and on, reads the helper again, so an
+    /// older helper that's gone now shows Ready without a click (ruling R19).
+    @Test func becomingActiveRereadsAnOldHelper() async {
+        let helper = FakeHelperManager(refresh: [.enabled], ensure: [.oldHelperRunning])
+        let center = NotificationCenter()
+        let model = await helperModel(helper, state: .oldHelperRunning, notifications: center)
+        #expect(helper.refreshCount == 0)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(await waitUntil { model.helperState == .enabled })
+        #expect(helper.refreshCount == 1)
+        #expect(helper.reinstallCount == 0)
+    }
+
+    /// From the moment BrewxPort's own update step starts until BrewxPort quits, nothing asks the helper: the bundle
+    /// may already be the new one, and neither side could validate the other against it (ruling R19). The
+    /// relaunched copy asks instead.
+    @Test func helperIsLeftAloneFromBrewxPortsOwnUpdateToTheRelaunch() async {
+        let helper = FakeHelperManager(refresh: [.requiresApproval], ensure: [.requiresApproval])
+        let center = NotificationCenter()
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        executor.observe = { helper.selfUpdateUnderway }
+        let relauncher = FakeRelauncher()
+        let model = BrewxPortAppModel(
+            services: F.services(catalog: FakeCatalog(engines: [.homebrew: .missing]), executor: executor,
+                                 helper: helper, relauncher: relauncher),
+            notifications: center)
+        model.pollSleep = { _ in try? await Task.sleep(for: .seconds(30)) }
+        model.quitNoticePause = { _ in }
+        var quits = 0
+        model.terminate = { _ in quits += 1 }
+        model.start()
+        #expect(await waitUntil { model.helperState == .requiresApproval && !model.checkingHelper })
+        // The control: coming back to the app reads a helper that waits for approval.
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        #expect(await waitUntil { helper.refreshCount == 1 && !model.checkingHelper })
+
+        let plan = ActionPlan(steps: [PlanFixtures.selfUpdate(systemOwned: false)], problems: [], notes: [],
+                              reason: "x")
+        #expect(model.start(plan, origin: .user))
+        #expect(await waitUntil { model.run.selfUpdateRunning })
+        // A check still waiting on the helper was told before the step started (ruling R21).
+        #expect(executor.observed == [true])
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(helper.refreshCount == 1)
+
+        // The swap worked: the run ends and BrewxPort relaunches, then quits after its notice pause.
+        executor.finish([.finished(0, 0), .done])
+        #expect(await waitUntil { quits == 1 })
+        #expect(relauncher.calls.count == 1)
+        center.post(name: NSApplication.didBecomeActiveNotification, object: nil)
+        model.checkHelper()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(helper.refreshCount == 1)
+        #expect(helper.ensureCount == 1)
+        // The swap happened, so it stays that way until BrewxPort quits.
+        #expect(helper.underwayCalls == [true])
+    }
+
+    /// Ruling R21: a run with BrewxPort's own update tells the helper manager before its first step starts, so a check
+    /// still waiting on the helper stops connecting, and the Update click doesn't wait for that check. A copy the
+    /// system owns has its run's own helper check first, which isn't cut short. An update that didn't swap the bundle
+    /// ends this with its run; a run without one never starts it.
+    @Test func selfUpdateRunStopsHelperChecksUntilItEnds() async {
+        let helper = FakeHelperManager()
+        let executor = FakeRunExecutor(events: [.started(0), .finished(0, 1), .done])
+        executor.observe = { helper.selfUpdateUnderway }
+        let model = BrewxPortAppModel(services: F.services(catalog: FakeCatalog(engines: [.homebrew: .missing]),
+                                                           executor: executor, helper: helper))
+        let own = ActionPlan(steps: [PlanFixtures.selfUpdate(systemOwned: false)], problems: [], notes: [],
+                             reason: "x")
+        #expect(model.start(own, origin: .user))
+        #expect(await waitUntil { executor.runs.count == 1 && !model.run.isRunning })
+        #expect(helper.ensureCount == 0)
+        #expect(executor.observed == [true])
+        #expect(helper.underwayCalls == [true, false])
+
+        // The update failed, so the helper may be asked again.
+        model.checkHelper()
+        #expect(await waitUntil { helper.ensureCount == 1 && !model.checkingHelper })
+
+        let system = ActionPlan(steps: [PlanFixtures.selfUpdate(systemOwned: true)], problems: [], notes: [],
+                                reason: "x")
+        #expect(model.start(system, origin: .user))
+        #expect(await waitUntil { executor.runs.count == 2 && !model.run.isRunning })
+        #expect(helper.ensureSawUnderway == [false, false])
+        #expect(executor.observed == [true, true])
+        #expect(helper.underwayCalls == [true, false, true, false])
+
+        _ = await F.source([F.package(.homebrew, .formula, "wget")], in: model)
+        model.perform(.install, on: [F.wget])
+        #expect(await waitUntil { executor.runs.count == 3 && !model.run.isRunning })
+        #expect(executor.observed == [true, true, false])
+        #expect(helper.underwayCalls == [true, false, true, false])
     }
 
     @Test func becomingActiveLeavesAReadyHelperAlone() async {

@@ -32,6 +32,16 @@ import BrewxPortRun
 /// wait until power is back; Check Now still checks and notifies. Automatic updates also wait while the person is
 /// exporting or has a sheet up. After the person cancels an automatic run, checks only notify until the next scheduled
 /// check; with checks off (Never) nothing runs by itself. The mode is read again before every automatic run.
+///
+/// Every check also asks GitHub for a newer BrewxPort (silently: a failure changes nothing), where this copy can
+/// update itself (`Services.canSelfUpdate`). Its update is never part of Update all. Under Notify me, and wherever it
+/// can't go by itself, it's told once per version. Under the automatic modes, a copy the person owns updates in two
+/// halves (ruling R16), each only once the window and Settings are closed and nothing else is going or waiting (the
+/// check's own runs and password part come first, ruling R13): it's downloaded and verified ahead, outside any run,
+/// then swapped in by a background run of its own, which restarts BrewxPort without its window. The swap waits for the
+/// way to be clear again however long that takes, so BrewxPort never restarts under a window or Settings the person
+/// opened meanwhile. A root-owned copy needs the password: Update everything makes its update the last step of the
+/// password run (or a password run of its own), and Update what doesn't need a password leaves it to the person.
 @MainActor @Observable public final class BackgroundUpdater {
     public enum State: Equatable, Sendable {
         case idle
@@ -86,6 +96,11 @@ import BrewxPortRun
 
     /// Where `lastChecked` is kept, as seconds since 1970 in UTF-8 text.
     static let lastCheckedKey = "lastUpdateCheck"
+    /// "BrewxPort 0.9.0 is ready" uses this id, so a newer version's notice replaces the last one.
+    static let selfUpdateID = "brewxport-update-available"
+    /// The last BrewxPort version told about, in UTF-8 text: each is told once (`NotifyLedger` keeps only package
+    /// managers' keys, so BrewxPort has its own).
+    static let notifiedSelfUpdateKey = "notifiedSelfUpdateVersion"
 
     public let settings: BackgroundSettings
     /// When the last check finished reading the lists, kept across launches. Nil until one has.
@@ -98,13 +113,15 @@ import BrewxPortRun
     /// When the next scheduled check is due (the system may run it a little later). Nil when none is scheduled.
     public private(set) var nextCheck: Date?
 
-    /// An automatic run that's going comes first, then a check, then the wait for the person.
+    /// An automatic run that's going comes first, then a check, then the wait for the person. The wait's count
+    /// includes BrewxPort's own update when it goes in the password run.
     public var state: State {
-        if let autoRun, let run = model?.run, run.isRunning, run.runNumber == autoRun.runNumber {
-            return .updating(runNumber: autoRun.runNumber)
+        if let run = model?.run, run.isRunning, let number = autoRun?.runNumber ?? selfUpdateRun,
+           run.runNumber == number {
+            return .updating(runNumber: number)
         }
         if checking { return .checking }
-        if let waiting { return .waitingForUser(count: waiting.count) }
+        if let waiting { return .waitingForUser(count: waiting.count + (passwordSelfUpdate == nil ? 0 : 1)) }
         return .idle
     }
 
@@ -113,6 +130,28 @@ import BrewxPortRun
     private var autoRun: AutoRun?
     /// The password-needing updates "Update everything" waits to run, by ref.
     private var waiting: Set<PackageRef>?
+    /// Automatic runs whose end is still being handled (`autoRunEnded` waits for the reload): a password part may
+    /// follow, so BrewxPort's own update waits for these too.
+    private var autoRunEndsPending = 0
+    /// The automatic run of BrewxPort's own update for a copy the person owns, while it goes.
+    @ObservationIgnored private var selfUpdateRun: Int?
+    /// That update is being downloaded and verified ahead (ruling R16): no run, nothing replaced.
+    @ObservationIgnored private var selfUpdatePreparation: Task<Void, Never>?
+    /// What that left, verified and waiting to be swapped in. It goes once it's swapped in, once it isn't the update
+    /// on offer any more, and before BrewxPort restarts or the updater stops.
+    @ObservationIgnored private var stagedSelfUpdate: StagedSelfUpdate?
+    /// That update waits to be prepared, or swapped in, by itself (`watchSelfUpdate`).
+    @ObservationIgnored private var selfUpdateArmed = false
+    /// Counts the waits for it, so only the latest one's watch acts.
+    @ObservationIgnored private var selfUpdateWatch = 0
+    /// The settle under way (`watchSelfUpdate`): the wait it belongs to and its timer. A reading that isn't ready, or
+    /// a newer wait, cancels it, so the next ready reading starts the settle over (ruling R24).
+    @ObservationIgnored private var selfUpdateSettling: (watch: Int, timer: Task<Void, Never>)?
+    /// How long the way must stay clear before that update starts. When a run the person started ends with the
+    /// window closed, the app brings the window back, and the window says it's showing only once its content has
+    /// appeared (the same moment `AppDelegate.launchSettle` waits for): without this, the update could start in
+    /// between and restart BrewxPort under the window. Tests shorten it.
+    @ObservationIgnored var selfUpdateSettle: Duration = .seconds(1)
 
     /// Weak: the model owns the updater, and the updater's tasks (a check, a run's end, a poll) can outlive it, as
     /// when the app quits or a test ends. Every task reads it again after each wait and does nothing once it's gone;
@@ -186,6 +225,8 @@ import BrewxPortRun
         /// Update everything's password run (the person's run, started without them clicking): its prompt can end
         /// "for now" (`endPromptForNow`).
         let asksPassword: Bool
+        /// BrewxPort's update for a root-owned copy, the run's last step (only a password run carries it).
+        let selfUpdate: SelfUpdateOffer?
     }
 
     /// Created by the model at the end of its init. Takes the notification clicks and the system's condition changes
@@ -226,6 +267,7 @@ import BrewxPortRun
             heldForPower = false
             heldForPerson = false
             stopWaiting()
+            disarmSelfUpdate()
             return
         }
         guard !services.isDemo else {
@@ -347,6 +389,9 @@ import BrewxPortRun
     ///
     /// `reload`: false when the lists are loading already for it (at launch), so the check reads that load, or, when
     /// the refresh finished, a reload after it.
+    ///
+    /// Once the lists are read, GitHub is asked for a newer BrewxPort, once per check, inside the loop: a run the
+    /// person starts during that wait sends the check round again like any other.
     private func check(_ kind: CheckKind, reload: Bool = true) async {
         guard model != nil else { return }
         if kind != .now, onLowPower {
@@ -372,6 +417,7 @@ import BrewxPortRun
         // after every wait, and the check stops once it's gone.
         var reloadStarted = !reload
         var refreshed = false
+        var askedForSelfUpdate = false
         while true {
             guard let runBefore = model?.run.isRunning else { return }
             if runBefore {
@@ -406,7 +452,14 @@ import BrewxPortRun
             guard let runAfter = model?.run.isRunning, let reloads = model?.listReloadCount else { return }
             if runAfter { continue }
             relations = await gatherRelations()
-            // The same when a run started while the relations were read, or the lists were reloaded meanwhile.
+            if !askedForSelfUpdate, let running = model?.runningVersion {
+                askedForSelfUpdate = true
+                // Not holding the model while GitHub answers. A failure keeps what the last check found.
+                let result = await BrewxPortAppModel.lookForSelfUpdate(services, running: running)
+                model?.keepSelfUpdate(result)
+            }
+            // The same when a run started while the relations or BrewxPort's update were read, or the lists were
+            // reloaded meanwhile.
             guard let model else { return }
             if model.run.isRunning || model.listReloadCount != reloads {
                 reloadStarted = true
@@ -487,6 +540,7 @@ import BrewxPortRun
         heldForPerson = false
         personWatch += 1
         stopWaiting()
+        dropSelfUpdate()
         promptWatch?.cancel()
         promptWatch = nil
         resumeRunEndWaiters()
@@ -500,6 +554,10 @@ import BrewxPortRun
     /// Automatic updates wait while power is low, or while the person is in the middle of something the run would stop
     /// or that no run starts under (`personBusy`); they don't happen at all with checks off (Never), or after a cancel
     /// until the next scheduled check. When they wait or don't happen, everything is notified instead.
+    ///
+    /// BrewxPort's own update: a root-owned copy's goes in Update everything's password part (`passwordSelfUpdate`),
+    /// which then waits for the person even with no package in it; a copy the person owns waits to run by itself
+    /// (`armSelfUpdate`). Otherwise it waits for the person and is told (`postSelfUpdate`).
     private func act() {
         guard let model else { return }
         let mode = effectiveMode
@@ -542,7 +600,8 @@ import BrewxPortRun
             }
             heldByRelations = Set(held.map(\.package.id))
             let (free, needing) = split(clear)
-            let passwordPart = mode == .everything && !needing.isEmpty ? Set(needing.map(\.package.id)) : nil
+            let passwordPart = mode == .everything && (!needing.isEmpty || passwordSelfUpdate != nil)
+                ? Set(needing.map(\.package.id)) : nil
             if !free.isEmpty, personBusy {
                 // The run would stop an export being read, or can't start under a sheet: it waits for the person to
                 // finish, and the password part after it. (A password part alone waits for them anyway.)
@@ -554,6 +613,10 @@ import BrewxPortRun
             postNeedsAttention(held, ignoredOrSkipped: ignoredOrSkipped, runtimes: runtimes.sorted(),
                                maybeRuntimes: maybeRuntimes.sorted())
         }
+        // Before the notices: an update that runs by itself isn't told as waiting. One staged for a release that's no
+        // longer on offer goes.
+        dropStaleStagedSelfUpdate()
+        if automatic, !heldForPower, ownSelfUpdate != nil { armSelfUpdate() } else { disarmSelfUpdate() }
         postAvailable()
     }
 
@@ -618,7 +681,7 @@ import BrewxPortRun
     public func isPasswordFree(_ request: ActionRequest) -> Bool {
         guard let model else { return false }
         let steps = ActionPlanner.make([request], engines: services.engines, order: model.engineOrder).steps
-        return !steps.isEmpty && steps.allSatisfy { RunRouting.route(for: $0) == .user }
+        return !steps.isEmpty && steps.allSatisfy { !RunRouting.route(for: $0).needsPassword }
     }
 
     private func split(_ requests: [ActionRequest]) -> (free: [ActionRequest], needing: [ActionRequest]) {
@@ -631,13 +694,18 @@ import BrewxPortRun
     }
 
     /// True when the run started. Never during a run, while something modal is up, or when this copy can't run.
-    private func startAutoRun(_ requests: [ActionRequest], origin: RunOrigin, passwordPart: Set<PackageRef>?) -> Bool {
-        guard !requests.isEmpty, let model, model.installRequests(requests, origin: origin), model.run.isRunning else {
+    /// `selfUpdate`: a root-owned BrewxPort's update, as the run's last step (the password run).
+    private func startAutoRun(_ requests: [ActionRequest], origin: RunOrigin, passwordPart: Set<PackageRef>?,
+                              selfUpdate: SelfUpdateOffer? = nil) -> Bool {
+        let step = selfUpdate.map { SelfUpdateStep(offer: $0, systemOwned: true) }
+        guard !requests.isEmpty || step != nil, let model,
+              model.installRequests(requests, origin: origin, selfUpdate: step), model.run.isRunning else {
             return false
         }
         autoRun = AutoRun(runNumber: model.run.runNumber,
                           requested: requests.map { ($0.package.id, $0.package.displayName, $0.package.latestVersion) },
-                          passwordPart: passwordPart, check: checksStarted, asksPassword: origin == .user)
+                          passwordPart: passwordPart, check: checksStarted, asksPassword: origin == .user,
+                          selfUpdate: selfUpdate)
         return true
     }
 
@@ -653,6 +721,11 @@ import BrewxPortRun
         let forNow = endingForNow
         endingForNow = false
         guard let model else { return }
+        if let run = selfUpdateRun, run == model.run.runNumber {
+            selfUpdateRun = nil
+            selfUpdateRunEnded(run: run, cancelled: model.run.cancelled, succeeded: model.run.selfUpdateSucceeded)
+            return
+        }
         guard let ended = autoRun, ended.runNumber == model.run.runNumber else {
             // The person's own run replaces a password run that was waiting for them. What it didn't update waits
             // like any update that waits, and is told once its end has reloaded the lists (a check going meanwhile
@@ -676,9 +749,45 @@ import BrewxPortRun
         if cancelled { heldAfterCancel = true }
         // Read now: a run the person starts while the lists reload replaces these steps.
         let results = Self.stepResults(model.run.steps)
+        let selfUpdated = ended.selfUpdate.map { _ in model.run.selfUpdateSucceeded }
+        autoRunEndsPending += 1
         Task { [weak self] in
-            await self?.autoRunEnded(ended, cancelled: cancelled, forNow: forNow, results: results)
+            await self?.autoRunEnded(ended, cancelled: cancelled, forNow: forNow, results: results,
+                                     selfUpdated: selfUpdated)
         }
+    }
+
+    /// The automatic run that swaps in BrewxPort's staged update ended, and BrewxPort didn't quit for the new copy:
+    /// the swap failed, or the person cancelled the run (a cancel holds automatic updates, like any automatic run's).
+    /// The staged copy goes (the swap removes it, but a run cancelled before its step never got there). A failure is
+    /// told, opening the run's log, since the window was closed. From now on it waits for the person
+    /// (`selfUpdateTried`), told once.
+    private func selfUpdateRunEnded(run: Int, cancelled: Bool, succeeded: Bool) {
+        discardStagedSelfUpdate()
+        if cancelled { heldAfterCancel = true }
+        if !cancelled, !succeeded, settings.notificationsOn {
+            services.notifier.post(id: summaryID(run: run),
+                                   title: Self.summaryTitle(updated: 0, failed: ["BrewxPort"], notConfirmed: []),
+                                   body: "", target: .runLog)
+        }
+        postSelfUpdate()
+    }
+
+    /// The run that just ended put BrewxPort's update in place, and BrewxPort quits now to open the new copy (ruling
+    /// R14, from `BrewxPortAppModel.runEnded`). When it was the automatic password run, what its packages came to is
+    /// told first, from the run's own step results: the lists aren't loaded again before quitting. Nothing else of the
+    /// run's end happens, and nothing more starts by itself: no schedule, no wait, no check waiting for this run's
+    /// end. An automatic update being prepared stops and one staged goes. True when a notice went out.
+    func runEndedBeforeRelaunch() -> Bool {
+        services.scheduler.cancel()
+        nextCheck = nil
+        stopWaiting()
+        dropSelfUpdate()
+        promptWatch?.cancel()
+        promptWatch = nil
+        guard let model, let ended = autoRun, ended.runNumber == model.run.runNumber else { return false }
+        autoRun = nil
+        return postSummary(ended, results: Self.stepResults(model.run.steps), selfUpdated: nil, reloaded: false)
     }
 
     /// What a run's step says about one package it named (`RunStep.refs`).
@@ -707,8 +816,11 @@ import BrewxPortRun
         return results
     }
 
+    /// `selfUpdated`: whether the BrewxPort update the run carried worked; nil when it carried none.
     private func autoRunEnded(_ ended: AutoRun, cancelled: Bool, forNow: Bool,
-                              results: [PackageRef: StepResult]) async {
+                              results: [PackageRef: StepResult], selfUpdated: Bool?) async {
+        // After any wait this starts for the password part, so BrewxPort's own update never slips in between.
+        defer { autoRunEndsPending -= 1 }
         guard let updates = model?.updates else { return }
         await updates.reloaded()
         await autoRunEndPause()
@@ -726,7 +838,7 @@ import BrewxPortRun
             postAvailable()
             return
         }
-        postSummary(ended, results: results)
+        postSummary(ended, results: results, selfUpdated: selfUpdated)
         // A check that started since this run did (one that waited for its end) decides the password part itself,
         // whether it has finished by now or not. The wait re-reads the mode and the power first.
         if let passwordPart = ended.passwordPart, ended.check == checksStarted { waitForUser(passwordPart) }
@@ -741,14 +853,21 @@ import BrewxPortRun
     ///   reload and checked everything; when it didn't answer, or couldn't check something, BrewxPort can't tell, so
     ///   it's "not confirmed".
     /// A row vanishing from the list never counts as updated by itself.
-    private func postSummary(_ ended: AutoRun, results: [PackageRef: StepResult]) {
-        guard let model else { return }
+    ///
+    /// BrewxPort's own update (`selfUpdated` false) is named among the failures; when it worked, BrewxPort restarts
+    /// and its new copy says so. Without the reload (`reloaded` false: BrewxPort is quitting for its new copy) each
+    /// package goes by its step alone, and one whose failed step named others too is "not confirmed". Nothing is
+    /// posted when there's nothing to tell. True when it posted.
+    @discardableResult
+    private func postSummary(_ ended: AutoRun, results: [PackageRef: StepResult], selfUpdated: Bool?,
+                             reloaded: Bool = true) -> Bool {
+        guard let model else { return false }
         let updates = model.updates
         let list = updates.list
         let answered = list.answeredEngines.subtracting(list.failedEngines)
         var updated: [String] = [], failed: [String] = [], notConfirmed: [String] = []
         for (ref, name, target) in ended.requested {
-            if let row = list.all.first(where: { $0.id == ref }),
+            if reloaded, let row = list.all.first(where: { $0.id == ref }),
                Self.stillOffered(row.package, held: updates.hold(for: row) != nil, target: target) {
                 failed.append(name)
                 continue
@@ -759,15 +878,20 @@ import BrewxPortRun
             case .failed:
                 failed.append(name)
             case .failedWithOthers:
-                let checkedAll = answered.contains(ref.engine) && list.unchecked[ref.engine]?.isEmpty != false
+                let checkedAll = reloaded && answered.contains(ref.engine)
+                    && list.unchecked[ref.engine]?.isEmpty != false
                 if checkedAll { updated.append(name) } else { notConfirmed.append(name) }
             }
         }
-        guard settings.notificationsOn else { return }
+        if selfUpdated == false { failed.append("BrewxPort") }
+        guard !updated.isEmpty || !failed.isEmpty || !notConfirmed.isEmpty, settings.notificationsOn else {
+            return false
+        }
         services.notifier.post(id: summaryID(run: ended.runNumber),
                                title: Self.summaryTitle(updated: updated.count, failed: failed,
                                                         notConfirmed: notConfirmed),
                                body: updated.joined(separator: ", "), target: .runLog)
+        return true
     }
 
     /// A package the reload still lists shows its update didn't take, unless it's held and offers a version newer than
@@ -863,7 +987,7 @@ import BrewxPortRun
             postAvailable()
             return true
         }
-        guard !waitingRequests(refs).isEmpty else {
+        guard !waitingRequests(refs).isEmpty || passwordSelfUpdate != nil else {
             stopWaiting()
             return true
         }
@@ -891,7 +1015,7 @@ import BrewxPortRun
         guard waiting == refs else { return }
         guard presented else {
             awaitingClick = true
-            postPasswordNeeded(waitingRequests(refs).map(\.package.id))
+            postPasswordNeeded(waitingRequests(refs).map(\.package.id), selfUpdate: passwordSelfUpdate != nil)
             startPoll()
             return
         }
@@ -900,11 +1024,14 @@ import BrewxPortRun
     }
 
     /// The waited-for password run, the window being up for its sheet. False when it can't start now (a run is
-    /// going, a sheet is up), so the wait goes on; true when the wait is over, whether it started or not.
+    /// going, a sheet is up), so the wait goes on; true when the wait is over, whether it started or not. A root-owned
+    /// BrewxPort's update is its last step (`passwordSelfUpdate`), so the sheet says BrewxPort restarts.
     private func startPasswordRun(_ refs: Set<PackageRef>) -> Bool {
         guard let model else { return true }
         let requests = waitingRequests(refs)
-        guard effectiveMode == .everything, settings.checksOn, !heldAfterCancel, !requests.isEmpty else {
+        let selfUpdate = passwordSelfUpdate
+        guard effectiveMode == .everything, settings.checksOn, !heldAfterCancel, !requests.isEmpty || selfUpdate != nil
+        else {
             tryPasswordRun()
             return true
         }
@@ -918,7 +1045,7 @@ import BrewxPortRun
         defer { model.run.nextRunPromptNeedsFocus = false }
         // Nothing stood in its way, so trying again wouldn't help (no step for it, say): the panel says why, and
         // the updates wait for the next check like any that wait.
-        if startAutoRun(requests, origin: .user, passwordPart: nil) {
+        if startAutoRun(requests, origin: .user, passwordPart: nil, selfUpdate: selfUpdate) {
             watchPrompt()
         } else {
             postAvailable()
@@ -931,7 +1058,7 @@ import BrewxPortRun
     /// already) to click.
     private func promptWaitingForFocus() {
         guard let model, let autoRun, autoRun.runNumber == model.run.runNumber else { return }
-        postPasswordNeeded(autoRun.requested.map(\.ref))
+        postPasswordNeeded(autoRun.requested.map(\.ref), selfUpdate: autoRun.selfUpdate != nil)
     }
 
     /// While the automatic password run goes, asks every `userPollInterval` whether the person is still at the Mac
@@ -964,6 +1091,224 @@ import BrewxPortRun
         return true
     }
 
+    // MARK: BrewxPort's own update
+
+    /// A root-owned BrewxPort's update when it goes in Update everything's password run, as its last step: found, in
+    /// a copy that updates itself, and not tried yet this launch (`selfUpdateTried`). Read live, so the wait follows
+    /// the latest check's answer and the mode.
+    private var passwordSelfUpdate: SelfUpdateOffer? {
+        guard let model, services.canSelfUpdate, effectiveMode == .everything,
+              case .available(let offer, .systemOwned)? = model.selfUpdate,
+              !model.selfUpdateTried.contains(offer.version) else { return nil }
+        return offer
+    }
+
+    /// The update of a copy the person owns, found and not tried yet this launch.
+    private var ownSelfUpdate: SelfUpdateOffer? {
+        guard let model, services.canSelfUpdate, case .available(let offer, .userOwned)? = model.selfUpdate,
+              !model.selfUpdateTried.contains(offer.version) else { return nil }
+        return offer
+    }
+
+    /// A check found an update for a copy the person owns, under an automatic mode: it's prepared, then swapped in,
+    /// by itself, each half once nothing is in its way (`selfUpdateWait`). Replaces any earlier wait.
+    private func armSelfUpdate() {
+        selfUpdateArmed = true
+        selfUpdateWatch += 1
+        watchSelfUpdate(selfUpdateWatch)
+    }
+
+    private func disarmSelfUpdate() {
+        selfUpdateArmed = false
+        selfUpdateWatch += 1
+        cancelSelfUpdateSettle()
+    }
+
+    private func cancelSelfUpdateSettle() {
+        selfUpdateSettling?.timer.cancel()
+        selfUpdateSettling = nil
+    }
+
+    /// The automatic update of a copy the person owns stops altogether: its wait, a preparation going, and a staged
+    /// copy (BrewxPort is restarting, or the updater stopping).
+    private func dropSelfUpdate() {
+        disarmSelfUpdate()
+        selfUpdatePreparation?.cancel()
+        selfUpdatePreparation = nil
+        discardStagedSelfUpdate()
+    }
+
+    /// Automatic updates happen now: a mode that updates by itself, checks on, and no cancel holding them.
+    private var updatesByItself: Bool { effectiveMode != .notify && settings.checksOn && !heldAfterCancel }
+
+    private enum SelfUpdateWait { case ready, waiting, dropped }
+
+    /// Whether the update of a copy the person owns can go by itself now, to be prepared or to be swapped in (ruling
+    /// R16: the same wait for both, so the swap and its restart wait for whatever opened during the preparation). The
+    /// Rules: the window and Settings closed, nothing running or being prepared, no sheet and no export. Ruling R13:
+    /// and only after the check's own work, so its restart never cuts any of it off: no check going, no automatic run
+    /// going or with its end still being handled, no password part waiting for the person, and no automatic run held
+    /// for the person or for power. Like every automatic update it waits for power, and after a cancel until the next
+    /// scheduled check. `dropped` once the mode no longer updates by itself.
+    private var selfUpdateWait: SelfUpdateWait {
+        guard let model else { return .waiting }
+        guard effectiveMode != .notify, settings.checksOn else { return .dropped }
+        let windows = model.mainWindowShowing || model.settingsWindowShowing
+        let automaticWork = checking || autoRun != nil || autoRunEndsPending > 0 || waiting != nil || heldForPerson
+            || heldForPower
+        let held = heldAfterCancel || onLowPower || !model.canRun
+        return windows || model.busy || personBusy || automaticWork || held ? .waiting : .ready
+    }
+
+    /// Follows what `selfUpdateWait` reads, like `watchPerson`. Once it's ready, the update's next half starts if
+    /// it's still ready `selfUpdateSettle` later (`selfUpdateSettled`), once: the wait ends as it starts. The settle
+    /// counts from the last time the way cleared: a reading that isn't ready cancels the timer, and the next ready one
+    /// starts a new one (ruling R24); a ready reading while the timer runs leaves it be. A newer wait or the updater
+    /// stopping ends this one; when the mode no longer updates by itself, the update waits for the person and is told.
+    private func watchSelfUpdate(_ token: Int) {
+        guard selfUpdateArmed, token == selfUpdateWatch, model != nil else { return }
+        let wait = withObservationTracking { selfUpdateWait } onChange: { [weak self] in
+            // Called before the change lands: read it again once it has.
+            Task { @MainActor in self?.watchSelfUpdate(token) }
+        }
+        if wait != .ready || selfUpdateSettling?.watch != token { cancelSelfUpdateSettle() }
+        switch wait {
+        case .waiting:
+            return
+        case .dropped:
+            disarmSelfUpdate()
+            postSelfUpdate()
+        case .ready:
+            // Clear since the timer started: it stands. A change meanwhile comes back through the tracking above.
+            guard selfUpdateSettling == nil else { return }
+            let settle = selfUpdateSettle
+            let timer = Task { [weak self] in
+                try? await Task.sleep(for: settle)
+                // Cancelled: the way didn't stay clear, or this wait ended.
+                guard !Task.isCancelled else { return }
+                self?.selfUpdateSettled(token)
+            }
+            selfUpdateSettling = (token, timer)
+        }
+    }
+
+    /// The way stayed clear for `selfUpdateSettle`: the update's next half starts, preparing it or swapping in what was
+    /// prepared, unless a newer wait replaced this one, something came up meanwhile (its own watch then waits for it),
+    /// or a preparation is still going (its end looks again). Either way this settle is over, so the next ready
+    /// reading may start another.
+    private func selfUpdateSettled(_ token: Int) {
+        if selfUpdateSettling?.watch == token { selfUpdateSettling = nil }
+        guard selfUpdateArmed, token == selfUpdateWatch, selfUpdatePreparation == nil, selfUpdateWait == .ready
+        else { return }
+        disarmSelfUpdate()
+        guard let offer = ownSelfUpdate else { return }
+        if let staged = stagedSelfUpdate, staged.version == offer.version {
+            startSelfUpdateSwap(offer, staged: staged)
+        } else {
+            prepareSelfUpdate(offer)
+        }
+    }
+
+    /// Ruling R16, first half: downloads and verifies the update into staging outside any run: no run panel, nothing
+    /// replaced and no restart, so the window or Settings may open meanwhile. A failure leaves nothing staged (the
+    /// package removes its work folder) and the update waits for the person from then on (`selfUpdateTried`), told
+    /// once; their Update shows in the run panel why it fails. A copy staged for another release goes first.
+    private func prepareSelfUpdate(_ offer: SelfUpdateOffer) {
+        discardStagedSelfUpdate()
+        guard let installer = services.selfUpdateInstaller else {
+            model?.selfUpdateTried.insert(offer.version)
+            postSelfUpdate()
+            return
+        }
+        selfUpdatePreparation = Task { [weak self] in
+            let result: Result<StagedSelfUpdate, SelfUpdateError>
+            do throws(SelfUpdateError) {
+                result = .success(try await installer.prepare(offer, log: { _ in }))
+            } catch {
+                result = .failure(error)
+            }
+            // Stopped meanwhile (BrewxPort restarting, the updater gone): what it staged is never used.
+            guard !Task.isCancelled, let self else {
+                if case .success(let staged) = result { installer.discard(staged) }
+                return
+            }
+            self.selfUpdatePrepared(offer, result)
+        }
+    }
+
+    /// The preparation ended. A staged copy waits for the swap, which waits for the way to be clear again however
+    /// long that takes; unless a newer release came meanwhile (it goes, and the newer one is prepared the same way),
+    /// or updates no longer happen by themselves (it waits for a check under which they do, and is told meanwhile).
+    private func selfUpdatePrepared(_ offer: SelfUpdateOffer, _ result: Result<StagedSelfUpdate, SelfUpdateError>) {
+        selfUpdatePreparation = nil
+        switch result {
+        case .failure(let error):
+            ModelLog.error("BrewxPort's update couldn't be prepared: \(error.message)")
+            model?.selfUpdateTried.insert(offer.version)
+            postSelfUpdate()
+        case .success(let staged):
+            stagedSelfUpdate = staged
+            dropStaleStagedSelfUpdate()
+            if ownSelfUpdate != nil, updatesByItself { armSelfUpdate() } else { postSelfUpdate() }
+        }
+    }
+
+    /// Ruling R16, second half: a background run whose one step swaps in what was prepared, once the way is clear
+    /// again, then BrewxPort restarts straight away, without its window (`BrewxPortAppModel.runEnded`). Counted as
+    /// tried before it starts, so whatever comes of it, nothing starts it by itself again this launch.
+    private func startSelfUpdateSwap(_ offer: SelfUpdateOffer, staged: StagedSelfUpdate) {
+        guard let model else { return }
+        model.selfUpdateTried.insert(offer.version)
+        let step = SelfUpdateStep(offer: offer, systemOwned: false, staged: staged)
+        guard model.installRequests([], origin: .background, selfUpdate: step), model.run.isRunning else {
+            discardStagedSelfUpdate()
+            postSelfUpdate()
+            return
+        }
+        selfUpdateRun = model.run.runNumber
+    }
+
+    private func discardStagedSelfUpdate() {
+        guard let staged = stagedSelfUpdate else { return }
+        stagedSelfUpdate = nil
+        services.selfUpdateInstaller?.discard(staged)
+    }
+
+    /// A staged copy that isn't the release on offer for a copy the person owns any more goes (a newer release came,
+    /// or none is on offer), unless it's being swapped in right now.
+    private func dropStaleStagedSelfUpdate() {
+        guard let staged = stagedSelfUpdate, selfUpdateRun == nil else { return }
+        if case .available(let offer, .userOwned)? = model?.selfUpdate, offer.version == staged.version { return }
+        discardStagedSelfUpdate()
+    }
+
+    /// BrewxPort's update is being handled without the person: waiting to go by itself, being prepared, going, or in
+    /// Update everything's password part (waiting for the person, or in the run going or the one to follow it).
+    private var selfUpdateHandled: Bool {
+        if selfUpdateArmed || selfUpdatePreparation != nil || selfUpdateRun != nil || autoRun?.selfUpdate != nil {
+            return true
+        }
+        return passwordSelfUpdate != nil && (waiting != nil || autoRun?.passwordPart != nil)
+    }
+
+    /// "BrewxPort 0.9.0 is ready", once per version (`notifiedSelfUpdateKey`), when it waits for the person: under
+    /// Notify me, for a root-owned copy outside Update everything, for a copy that can't update in place (with the
+    /// reason), and when an automatic update can't go (low power, after a cancel, tried already). Recorded as told
+    /// even with notifications off, like the packages' notices. Clicking it opens Updates.
+    private func postSelfUpdate() {
+        guard let model, case .available(let offer, let location)? = model.selfUpdate, !selfUpdateHandled,
+              services.store.data(forKey: Self.notifiedSelfUpdateKey) != Data(offer.version.utf8) else { return }
+        selfUpdateTold(offer.version)
+        guard settings.notificationsOn else { return }
+        services.notifier.post(id: Self.selfUpdateID, title: SelfUpdateCopy.readyTitle(offer.version),
+                               body: SelfUpdateCopy.readyBody(location), target: .updates)
+    }
+
+    /// Records `version` as told: Check for BrewxPort Updates… showed it, so no notice repeats it.
+    func selfUpdateTold(_ version: String) {
+        services.store.set(Data(version.utf8), forKey: Self.notifiedSelfUpdateKey)
+    }
+
     // MARK: System changes and clicks
 
     /// Power back: a deferred scheduled check runs, or else a check for the automatic updates that waited. Any
@@ -982,6 +1327,8 @@ import BrewxPortRun
             }
         }
         if waiting != nil { tryPasswordRun() }
+        // Power isn't something the watch can follow: look again.
+        if selfUpdateArmed { armSelfUpdate() }
     }
 
     /// A click on one of BrewxPort's notifications. It's the person's own action, so the window comes forward
@@ -1022,8 +1369,14 @@ import BrewxPortRun
     /// ignored or skipped package (`heldByRelations`, told by `postNeedsAttention`). Posted when one of them is a
     /// version not told before; N always counts them all (with a per-manager breakdown), so the notice that replaces
     /// the last one never drops a row. Recorded as told even with notifications off, so turning them on doesn't
-    /// replay old news; the badge shows them either way.
+    /// replay old news; the badge shows them either way. BrewxPort's own update, when it waits for the person too, has
+    /// its own notice (`postSelfUpdate`).
     private func postAvailable() {
+        postPackagesAvailable()
+        postSelfUpdate()
+    }
+
+    private func postPackagesAvailable() {
         guard let updates = model?.updates else { return }
         let left = handledRefs.union(heldByRelations).union(heldForTools)
         let rows = updates.updateAllRequests().compactMap { request -> PackageRow? in
@@ -1079,16 +1432,18 @@ import BrewxPortRun
     /// was asked for. Under one id, so each replaces the last. It stays out of the notify-once ledger: if the person
     /// then cancels, those updates wait for the next scheduled check and are told as available (once), as any that
     /// wait. Clicking it opens Updates and starts the run (`open`), or shows the waiting sheet once the window is key.
-    private func postPasswordNeeded(_ refs: [PackageRef]) {
+    /// BrewxPort's own update (`selfUpdate`) counts as one of them, so a password run for it alone is asked for too.
+    private func postPasswordNeeded(_ refs: [PackageRef], selfUpdate: Bool = false) {
         guard let updates = model?.updates else { return }
         let rows = refs.compactMap { updates.list.byRef[$0] }
-        guard !rows.isEmpty, !passwordNoticePosted else { return }
+        let count = rows.count + (selfUpdate ? 1 : 0)
+        guard count > 0, !passwordNoticePosted else { return }
         passwordNoticePosted = true
         guard settings.notificationsOn else { return }
-        services.notifier.post(id: Self.passwordID,
-                               title: rows.count == 1
-                                   ? "1 update needs your password" : "\(rows.count) updates need your password",
-                               body: breakdown(rows), target: .updates)
+        let body = ([breakdown(rows)].filter { !$0.isEmpty } + (selfUpdate ? ["BrewxPort"] : []))
+            .joined(separator: ", ")
+        let title = count == 1 ? "1 update needs your password" : "\(count) updates need your password"
+        services.notifier.post(id: Self.passwordID, title: title, body: body, target: .updates)
     }
 
     /// "Homebrew 2, MacPorts 1", in the engine order.

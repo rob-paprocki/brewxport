@@ -1,0 +1,4 @@
+/STAGING/BrewxPort.app: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: PLACEHOLDER NAME (PLACEHOLDERID)
+exit=0

@@ -22,7 +22,7 @@ public enum CheckInterval: String, CaseIterable, Sendable {
 public enum AutoUpdateMode: String, CaseIterable, Sendable {
     /// Notify only; nothing changes until the person clicks.
     case notify
-    /// Run the updates that need no password (`RunRouting.route == .user`); notify the rest.
+    /// Run the updates that need no password (`RunRoute.needsPassword` is false); notify the rest.
     case passwordFree
     /// As `passwordFree`, then the password-needing updates once the person is at the Mac.
     case everything

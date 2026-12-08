@@ -7,6 +7,9 @@ public enum MenuBarAction: Equatable, Sendable {
     /// One package manager's updates, or every update (nil): `menuUpdate(engine:)`.
     case update(EngineID?)
     case checkNow
+    /// "BrewxPort <version> is ready": starts the update, or for a copy that can't update in place, opens the window
+    /// where the Updates page says why.
+    case updateBrewxPort
     /// "Refresh MacPorts…": the window first (the password sheet is in it), then `refreshMacPortsCatalogue()`.
     case refreshMacPorts
     /// Open BrewxPort, and Show while a run is going (the run panel is in the window).
@@ -53,6 +56,11 @@ public enum MenuBarItem: Equatable, Sendable {
         switch action {
         case .update(let engine):
             model.menuUpdate(engine: engine)
+        case .updateBrewxPort:
+            if !model.updateBrewxPort(), case .available(_, .cantUpdate)? = model.selfUpdate {
+                model.sidebar = .updates
+                model.openMainWindow?()
+            }
         case .checkNow:
             // The task holds the updater, not the model: a check can wait a long time (for a run's end).
             let background = model.background!
@@ -95,6 +103,21 @@ public enum MenuBarItem: Equatable, Sendable {
 
     private static func updateItems(_ model: BrewxPortAppModel) -> [MenuBarItem] {
         if model.run.isRunning { return [.text(runningText(model.run)), .button("Show", .openWindow)] }
+        guard let selfUpdate = selfUpdateItems(model) else { return packageItems(model) }
+        return selfUpdate + packageItems(model)
+    }
+
+    /// BrewxPort's own update above the package lines, also when there are no package updates. It is on unless Update
+    /// couldn't start now (a sheet is up, or something else is running); a copy that can't update stays on, since
+    /// it opens the Updates page.
+    private static func selfUpdateItems(_ model: BrewxPortAppModel) -> [MenuBarItem]? {
+        guard case .available(let offer, let location)? = model.selfUpdate else { return nil }
+        var enabled = !model.modalUp && !model.busy
+        if case .cantUpdate = location { enabled = true }
+        return [.button(SelfUpdateCopy.menuLine(offer.version), .updateBrewxPort, enabled: enabled), .divider]
+    }
+
+    private static func packageItems(_ model: BrewxPortAppModel) -> [MenuBarItem] {
         // Each request is planned once per build: per manager, then Update All from those answers.
         let byEngine = Dictionary(grouping: model.updates.updateAllRequests(), by: \.package.id.engine)
         let managers = model.engineOrder.compactMap { engine -> (engine: EngineID, count: Int, password: Bool)? in
@@ -134,10 +157,12 @@ public enum MenuBarItem: Equatable, Sendable {
     /// "Updating… Homebrew: jq, wget": the step that's running, or just "Updating…" before one starts (the helper
     /// check, the password). A run that isn't only updates (an install from the window, say) says "Running…". A run
     /// nobody clicked for whose password sheet waits for BrewxPort to be active says "Waiting for your password".
+    /// BrewxPort's own update says "Updating BrewxPort…" rather than its title after a verb.
     private static func runningText(_ run: RunController) -> String {
         if run.passwordWaitsForFocus { return RunController.waitingForPassword }
         let verb = run.steps.allSatisfy { $0.operation == .upgrade } ? "Updating…" : "Running…"
         guard let step = run.steps.first(where: { $0.state == .running }) else { return verb }
+        if step.isSelfUpdate { return SelfUpdateCopy.updating }
         return "\(verb) \(step.title)"
     }
 

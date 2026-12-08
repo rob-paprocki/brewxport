@@ -77,7 +77,7 @@ struct MenuBarScene: Scene {
                     .keepsMainWindowOpener()
             }
         } label: {
-            MenuBarLabel(count: model?.updates.badgeCount ?? 0, running: model?.run.isRunning ?? false)
+            MenuBarLabel(count: model?.badgeCount ?? 0, running: model?.run.isRunning ?? false)
                 .keepsMainWindowOpener()
         }
         .menuBarExtraStyle(.menu)

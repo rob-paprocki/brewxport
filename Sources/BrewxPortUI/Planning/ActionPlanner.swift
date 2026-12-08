@@ -20,14 +20,29 @@ public struct ActionPlan: Sendable, Equatable {
     public let steps: [RunStep]
     public let problems: [String]
     public let notes: [String]
-    /// What the password prompt says the password is for.
+    /// What the password prompt says the password is for. With BrewxPort's own update among the steps it ends with
+    /// `restartNote`, so the person isn't surprised when BrewxPort quits and opens again.
     public let reason: String
 
+    /// Added to `reason` for a plan that updates BrewxPort itself.
+    static let restartNote = SelfUpdateCopy.restartNote
+
+    /// `reason` gets `restartNote` when `steps` hold BrewxPort's update, once: a plan rebuilt from another's reason
+    /// (`keepingRuntimes`) already has it.
     public init(steps: [RunStep], problems: [String], notes: [String], reason: String) {
         self.steps = steps
         self.problems = problems
         self.notes = notes
-        self.reason = reason
+        let restarts = steps.contains { $0.selfUpdate != nil } && !reason.hasSuffix(Self.restartNote)
+        self.reason = restarts ? reason + Self.restartNote : reason
+    }
+
+    /// The prompt's reason for the steps that actually run: without `restartNote` when the preflight left BrewxPort's
+    /// update out, so the prompt doesn't promise a restart that won't happen.
+    func reason(running steps: [RunStep]) -> String {
+        let updates = steps.contains { $0.selfUpdate != nil }
+        guard !updates, reason.hasSuffix(Self.restartNote) else { return reason }
+        return String(reason.dropLast(Self.restartNote.count))
     }
 }
 

@@ -324,11 +324,12 @@ extension BrewxPortAppModel {
     /// dependency (`keptRuntimes`): its cleanup would otherwise remove it once nothing else needs it. Otherwise as it is.
     ///
     /// Before any answer (`keptRuntimesPending`: launch, before Installed has loaded, or while the engines are asked)
-    /// it fails closed: autoremove is off.
+    /// it fails closed: autoremove is off. BrewxPort's own update is left as it is: its Homebrew engine is only a
+    /// placeholder.
     func keepingRuntimes(_ plan: ActionPlan) -> ActionPlan {
         guard keptRuntimesPending || !keptRuntimes.isEmpty else { return plan }
         let steps = plan.steps.map { step in
-            step.engine == .homebrew && step.operation == .upgrade
+            step.selfUpdate == nil && step.engine == .homebrew && step.operation == .upgrade
                 ? step.addingUserEnvironment(MoveRunBuilder.homebrewRemovalEnvironment) : step
         }
         return ActionPlan(steps: steps, problems: plan.problems, notes: plan.notes, reason: plan.reason)

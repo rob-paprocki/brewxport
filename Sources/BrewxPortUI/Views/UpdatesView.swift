@@ -1,4 +1,5 @@
 import BrewxPortCore
+import BrewxPortRun
 import SwiftUI
 
 /// Updates: every engine's outdated packages with checkboxes, sortable columns, Update all, Update N (the checked
@@ -14,6 +15,14 @@ struct UpdatesView: View {
         @Bindable var updates = model.updates
         let list = updates.list
         VStack(spacing: 0) {
+            if let note = model.updatedNote {
+                UpdatedNote(text: note) { model.dismissUpdatedNote() }
+                Divider()
+            }
+            if case .available(let offer, let location)? = model.selfUpdate {
+                SelfUpdateBanner(offer: offer, location: location, canUpdate: !model.busy) { model.updateBrewxPort() }
+                Divider()
+            }
             if !list.errors.isEmpty {
                 ErrorBanner(lines: list.errors)
                 Divider()
@@ -92,6 +101,63 @@ struct UpdatesView: View {
         }
     }
 
+}
+
+/// BrewxPort's own update, above the list whether or not the packages are grouped (the table has sections only
+/// then), and when the list is empty. The words are `SelfUpdateCopy.banner`.
+private struct SelfUpdateBanner: View {
+    let offer: SelfUpdateOffer
+    let location: SelfUpdateLocation
+    /// Off while a run or a check is going: Update would do nothing.
+    let canUpdate: Bool
+    let update: () -> Void
+
+    var body: some View {
+        let banner = SelfUpdateCopy.banner(offer, location)
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.app")
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(banner.title).fontWeight(.semibold)
+                if let note = banner.note {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Link(SelfUpdateCopy.whatsNew, destination: offer.releasePage)
+            if banner.canUpdate {
+                Button(SelfUpdateCopy.update, action: update)
+                    .disabled(!canUpdate)
+                    .help(SelfUpdateCopy.updateHelp(offer.version))
+            }
+        }
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+        .accessibilityElement(children: .contain)
+    }
+}
+
+/// The one-time note after BrewxPort restarted for an update.
+private struct UpdatedNote: View {
+    let text: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack {
+            Label(text, systemImage: "checkmark.circle")
+                .font(.callout)
+            Spacer()
+            Button(SelfUpdateCopy.dismiss, action: dismiss).controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
 }
 
 private struct UpdatesTable: View {

@@ -79,6 +79,14 @@ enum Steps {
     }
 
     static let sudoVerify = ["/usr/bin/sudo", "-A", "-k", "-v"]
+
+    static let offer = SelfUpdateOffer(
+        version: "0.9.0",
+        zip: ReleaseAsset(name: "BrewxPort-0.9.0.zip", url: URL(string: "https://example.invalid/BrewxPort-0.9.0.zip")!,
+                          sha256: String(repeating: "a", count: 64), size: 10),
+        releasePage: URL(string: "https://example.invalid/release")!)
+
+    static func selfUpdate(systemOwned: Bool) -> RunStep { RunStep.selfUpdate(offer, systemOwned: systemOwned) }
 }
 
 /// Records what a verifier was asked and answers with a fixed list of missing names.
@@ -197,6 +205,33 @@ final class VerifierProbe: @unchecked Sendable {
     @Test func newStepFieldsDefaultOff() {
         #expect(Steps.formula().requiresAllEarlier == false)
         #expect(Steps.formula().verifyInstalled == nil)
+        #expect(Steps.formula().selfUpdate == nil)
+    }
+
+    @Test func selfUpdateRoutesByOwnership() {
+        let mine = Steps.selfUpdate(systemOwned: false)
+        let system = Steps.selfUpdate(systemOwned: true)
+        #expect(RunRouting.route(for: mine) == .selfUpdateUser)
+        #expect(RunRouting.route(for: system) == .helperSelfUpdate)
+        #expect(mine.selfUpdate == SelfUpdateStep(offer: Steps.offer, systemOwned: false))
+        #expect(system.selfUpdate == SelfUpdateStep(offer: Steps.offer, systemOwned: true))
+        #expect(mine.title == "Update BrewxPort to 0.9.0")
+        #expect(mine.operation == .upgrade)
+        // Its Homebrew engine is a placeholder: no packages, and not Homebrew's refresh.
+        #expect(mine.refs.isEmpty)
+        #expect(!mine.isHomebrewRefresh)
+        // A check step's rule still comes first.
+        let checked = RunStep(engine: .homebrew, operation: .upgrade, spec: mine.spec, title: mine.title,
+                              verifyInstalled: [], selfUpdate: mine.selfUpdate)
+        #expect(RunRouting.route(for: checked) == .user)
+        // A copy keeps it.
+        #expect(mine.addingUserEnvironment(["A": "1"]).selfUpdate == mine.selfUpdate)
+        // Only the system-owned copy needs the password.
+        #expect(!RunRoute.user.needsPassword)
+        #expect(!RunRoute.selfUpdateUser.needsPassword)
+        for route: RunRoute in [.userWithAskpass, .sudoAskpass, .helper, .helperSetup, .helperSelfUpdate] {
+            #expect(route.needsPassword)
+        }
     }
 }
 
@@ -225,9 +260,11 @@ final class VerifierProbe: @unchecked Sendable {
             passwords = FakePasswords(answers: answers)
         }
 
-        func session(host: Arch = .arm64, isAdministrator: Bool? = true) -> RunSession {
+        func session(host: Arch = .arm64, isAdministrator: Bool? = true,
+                     selfUpdater: (any SelfUpdateInstalling)? = nil) -> RunSession {
             RunSession(runner: runner, helper: helper, passwords: passwords, askpassPath: "/fake/brewxport-askpass",
                        host: host, baseEnvironment: RunSessionTests.base, isAdministrator: { isAdministrator },
+                       selfUpdater: selfUpdater,
                        makeAskpassServer: { [self] _, _ in
                            try lock.withLock {
                                if let error = _serverError { throw error }
@@ -666,6 +703,157 @@ final class VerifierProbe: @unchecked Sendable {
     @Test func dependentStepRunsAfterSuccessfulSetup() async {
         let h = Harness()
         let events = await collect(h.session().run([Steps.setup(.nanobrew), Steps.nbInit()]))
+        #expect(events.contains(.finished(1, 0)))
+    }
+
+    // MARK: BrewxPort's own update
+
+    @Test func sessionInstallsInProcessForUserOwned() async {
+        // A standard account updates its own copy: no admin check, no password, no helper, nothing launched.
+        let h = Harness()
+        let updater = FakeSelfUpdater()
+        let events = await collect(h.session(isAdministrator: false, selfUpdater: updater)
+            .run([Steps.selfUpdate(systemOwned: false)]))
+        #expect(updater.offers == [Steps.offer])
+        #expect(h.passwords.calls == 0)
+        #expect(h.helper.authorizeCalls == 0)
+        #expect(h.helper.replaceCalls.isEmpty)
+        #expect(h.runner.calls.isEmpty)
+        #expect(events == [.started(0), .output(0, .stdout("Installing BrewxPort 0.9.0…")), .finished(0, 0), .done])
+
+        // BrewxPort restarts straight after the swap, so nothing runs after it.
+        let after = Harness()
+        let swapped = await collect(after.session(selfUpdater: FakeSelfUpdater())
+            .run([Steps.selfUpdate(systemOwned: false), Steps.formula()]))
+        #expect(swapped == [.started(0), .output(0, .stdout("Installing BrewxPort 0.9.0…")), .finished(0, 0), .done])
+        #expect(after.runner.calls.isEmpty)
+
+        // A failed update says why in the installer's words, and stops nothing else.
+        let failing = Harness()
+        let broken = FakeSelfUpdater()
+        broken.error = .digest
+        let failed = await collect(failing.session(selfUpdater: broken)
+            .run([Steps.selfUpdate(systemOwned: false), Steps.formula()]))
+        #expect(failed.contains(.output(0, .stderr(SelfUpdateError.digest.message))))
+        #expect(failed.contains(.finished(0, -1)))
+        #expect(failed.contains(.finished(1, 0)))
+    }
+
+    /// Ruling R16: an automatic update downloaded and verified ahead is only swapped in by its step, never downloaded
+    /// again, and only when it's the step's own version.
+    @Test func sessionSwapsAStagedUpdateInProcess() async {
+        let h = Harness()
+        let updater = FakeSelfUpdater()
+        let staged = StagedSelfUpdate(version: "0.9.0",
+                                      app: URL(fileURLWithPath: "/nonexistent/unpacked/BrewxPort.app"))
+        let events = await collect(h.session(selfUpdater: updater)
+            .run([RunStep.selfUpdate(Steps.offer, systemOwned: false, staged: staged), Steps.formula()]))
+        #expect(updater.swaps == [staged])
+        #expect(updater.offers.isEmpty)
+        #expect(h.passwords.calls == 0)
+        #expect(h.runner.calls.isEmpty)
+        #expect(events == [.started(0), .output(0, .stdout("Installing BrewxPort 0.9.0…")), .finished(0, 0), .done])
+
+        let other = Harness()
+        let unused = FakeSelfUpdater()
+        let refused = await collect(other.session(selfUpdater: unused).run([
+            RunStep.selfUpdate(Steps.offer, systemOwned: false,
+                               staged: StagedSelfUpdate(version: "0.9.1", app: staged.app)),
+        ]))
+        #expect(unused.swaps.isEmpty && unused.offers.isEmpty)
+        #expect(refused.contains(.finished(0, -1)))
+
+        let failing = Harness()
+        let broken = FakeSelfUpdater()
+        broken.error = .signature("changed")
+        let failed = await collect(failing.session(selfUpdater: broken)
+            .run([RunStep.selfUpdate(Steps.offer, systemOwned: false, staged: staged)]))
+        #expect(failed.contains(.output(0, .stderr("changed"))))
+        #expect(failed.contains(.finished(0, -1)))
+    }
+
+    @Test func sessionCallsHelperForSystemOwned() async {
+        let h = Harness()
+        let updater = FakeSelfUpdater()
+        let events = await collect(h.session(selfUpdater: updater)
+            .run([Steps.formula(), Steps.selfUpdate(systemOwned: true)]))
+        #expect(h.passwords.calls == 1)
+        #expect(h.helper.authorizeCalls == 1)
+        #expect(h.helper.replaceCalls.map(\.version) == ["0.9.0"])
+        #expect(h.helper.replaceCalls.first?.authorization == FakeHelper.token)
+        #expect(updater.offers.isEmpty)
+        #expect(events.contains(.output(1, .stdout("replace BrewxPort with 0.9.0"))))
+        #expect(events.contains(.finished(1, 0)))
+
+        // The right ran out: authorize again with the held password, once, like a setup step.
+        let expired = Harness()
+        expired.helper.replaceResults = [.fail(HelperError.notAuthorized), .reply(0, nil)]
+        let retried = await collect(expired.session().run([Steps.selfUpdate(systemOwned: true)]))
+        #expect(expired.helper.authorizeCalls == 2)
+        #expect(expired.helper.replaceCalls.count == 2)
+        #expect(retried.contains(.finished(0, 0)))
+
+        // The helper's refusal is the step's failure, in the helper's words.
+        let refused = Harness()
+        refused.helper.replaceResults = [.reply(-1, "Only /Applications/BrewxPort.app can be updated this way.")]
+        let failed = await collect(refused.session().run([Steps.selfUpdate(systemOwned: true)]))
+        #expect(failed.contains(.output(0, .stderr("Only /Applications/BrewxPort.app can be updated this way."))))
+        #expect(failed.contains(.finished(0, -1)))
+
+        // A standard account gets no prompt and no helper call, like any root step.
+        let standard = Harness()
+        let denied = await collect(standard.session(isAdministrator: false)
+            .run([Steps.selfUpdate(systemOwned: true)]))
+        #expect(standard.passwords.calls == 0)
+        #expect(standard.helper.replaceCalls.isEmpty)
+        #expect(denied.contains(.privilegeUnavailable(RunSession.notAnAdministrator)))
+    }
+
+    @Test func cancelDuringSelfUpdateWaitsForTheStep() async {
+        // In-process: Cancel pressed mid-install doesn't stop it; it finishes, and a swap that worked ends the run.
+        let h = Harness()
+        let updater = FakeSelfUpdater()
+        let session = h.session(selfUpdater: updater)
+        updater.onInstall = { session.cancel() }
+        let events = await collect(session.run([Steps.selfUpdate(systemOwned: false), Steps.formula()]))
+        #expect(events == [.started(0), .output(0, .stdout("Installing BrewxPort 0.9.0…")), .finished(0, 0), .done])
+
+        // Through the helper: the call isn't dropped either.
+        let root = Harness()
+        let rootSession = root.session()
+        root.helper.onReplace = { rootSession.cancel() }
+        let replaced = await collect(rootSession.run([Steps.selfUpdate(systemOwned: true), Steps.port()]))
+        #expect(replaced.contains(.finished(0, 0)))
+        #expect(!replaced.contains(.cancelled))
+        #expect(root.helper.runCalls.isEmpty)
+
+        // An update that fails meanwhile: the cancel takes effect once it has ended.
+        let failing = Harness()
+        let broken = FakeSelfUpdater()
+        broken.error = .digest
+        let failingSession = failing.session(selfUpdater: broken)
+        broken.onInstall = { failingSession.cancel() }
+        let failed = await collect(failingSession.run([Steps.selfUpdate(systemOwned: false), Steps.formula()]))
+        #expect(failed == [.started(0), .output(0, .stdout("Installing BrewxPort 0.9.0…")),
+                           .output(0, .stderr(SelfUpdateError.digest.message)), .finished(0, -1), .cancelled, .done])
+
+        // Cancelled before it starts: skipped, as any step.
+        let early = Harness()
+        let unused = FakeSelfUpdater()
+        let earlySession = early.session(selfUpdater: unused)
+        early.runner.onStream = { index in if index == 0 { earlySession.cancel() } }
+        let skipped = await collect(earlySession.run([Steps.formula(), Steps.selfUpdate(systemOwned: false)]))
+        #expect(skipped == [.started(0), .finished(0, 0), .cancelled, .done])
+        #expect(unused.offers.isEmpty)
+    }
+
+    @Test func noSelfUpdaterFailsTheStep() async {
+        let h = Harness()
+        let events = await collect(h.session().run([Steps.selfUpdate(systemOwned: false), Steps.formula()]))
+        #expect(events.contains(.output(0, .stderr("This copy of BrewxPort can't update itself."))))
+        #expect(events.contains(.finished(0, -1)))
+        #expect(h.passwords.calls == 0)
+        // Nothing was swapped, so the rest of the run goes on.
         #expect(events.contains(.finished(1, 0)))
     }
 

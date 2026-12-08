@@ -53,7 +53,7 @@ import BrewxPortRun
         #expect(casks.map(\.isHomebrewRefresh) == [true, false])
         let (kept, notes) = RunPreflight.filter(casks, helperState: .enabled, isAdministrator: false)
         #expect(kept.isEmpty)
-        #expect(notes == ["Skipped Homebrew casks: zoom: they need an administrator account, and this one isn't."])
+        #expect(notes == ["Skipped Homebrew casks: zoom: it needs an administrator account, and this one isn't."])
 
         // A formula too: the refresh stays, before it.
         let mixed = Self.homebrewUpgrades([F.request(.upgrade, .homebrew, .formula, "wget"),
@@ -63,7 +63,7 @@ import BrewxPortRun
         #expect(mixedKept == [mixed[0], mixed[1]])
         #expect(mixedKept.map(\.isHomebrewRefresh) == [true, false])
         #expect(mixedKept.map(\.spec.arguments) == [["update"], ["upgrade", "wget"]])
-        #expect(mixedNotes == ["Skipped Homebrew casks: zoom: they need an administrator account, and this one isn't."])
+        #expect(mixedNotes == ["Skipped Homebrew casks: zoom: it needs an administrator account, and this one isn't."])
 
         // Another manager's steps after a lone refresh don't keep it (on Intel, nanobrew's come after Homebrew's).
         let withNanobrew = Self.homebrewUpgrades([F.request(.upgrade, .homebrew, .cask, "zoom"),
@@ -73,10 +73,40 @@ import BrewxPortRun
                                                        ["upgrade", "ripgrep"]])
         let (otherKept, otherNotes) = RunPreflight.filter(withNanobrew, helperState: .enabled, isAdministrator: false)
         #expect(otherKept.map(\.spec.arguments) == [["upgrade", "ripgrep"]])
-        #expect(otherNotes == ["Skipped Homebrew casks: zoom: they need an administrator account, and this one isn't."])
+        #expect(otherNotes == ["Skipped Homebrew casks: zoom: it needs an administrator account, and this one isn't."])
 
         // An administrator keeps the refresh with the casks.
         #expect(RunPreflight.filter(casks, helperState: .enabled, isAdministrator: true).steps == casks)
+    }
+
+    @Test func standardAccountDropsSystemOwnedSelfUpdate() {
+        let system = F.selfUpdate(systemOwned: true)
+        let own = F.selfUpdate(systemOwned: false)
+        // A root-owned copy needs an administrator, like any root step.
+        let (kept, notes) = RunPreflight.filter([F.formula(), system], helperState: .enabled, isAdministrator: false)
+        #expect(kept == [F.formula()])
+        #expect(notes == ["Skipped Update BrewxPort to 0.9.0: it needs an administrator account, and this one isn't."])
+        // The person's own copy updates without one.
+        let (ownKept, ownNotes) = RunPreflight.filter([F.cask(), own], helperState: .enabled, isAdministrator: false)
+        #expect(ownKept == [own])
+        #expect(ownNotes == ["Skipped Upgrade blackhole-2ch: it needs an administrator account, and this one isn't."])
+        // Its placeholder engine doesn't keep a Homebrew refresh whose casks were dropped.
+        let refreshed = Self.homebrewUpgrades([F.request(.upgrade, .homebrew, .cask, "zoom")]) + [own]
+        #expect(RunPreflight.filter(refreshed, helperState: .enabled, isAdministrator: false).steps == [own])
+
+        // While the helper isn't ready, the root-owned copy's update waits for it; the person's own doesn't use it.
+        #expect(RunPreflight.usesHelper(system))
+        #expect(!RunPreflight.usesHelper(own))
+        let (ready, helperNotes) = RunPreflight.filter([system], helperState: .requiresApproval, isAdministrator: true)
+        #expect(ready.isEmpty)
+        #expect(helperNotes == ["Skipped Update BrewxPort to 0.9.0. The BrewxPort update needs BrewxPort's helper, "
+                                + "and it isn't ready: " + HelperStateDisplay.text(for: .requiresApproval)])
+        #expect(RunPreflight.filter([own], helperState: .requiresApproval, isAdministrator: true).steps == [own])
+        let (_, mixedNotes) = RunPreflight.filter([F.port("curl"), system], helperState: .failed("x"),
+                                                  isAdministrator: true)
+        #expect(mixedNotes == ["Skipped Upgrade curl; Update BrewxPort to 0.9.0. MacPorts updates and the BrewxPort "
+                               + "update need BrewxPort's helper, and it isn't ready: "
+                               + HelperStateDisplay.text(for: .failed("x"))])
     }
 
     @Test func standardUserWithOnlyUserStepsHasNoNote() {
@@ -112,6 +142,15 @@ import BrewxPortRun
             "Skipped Install curl; Remove tree; Upgrade wget. MacPorts changes need BrewxPort's helper, and it isn't ready: "))
     }
 
+    /// The note sits in the run panel, which offers Open Login Items but no Check again.
+    @Test func olderHelperNotePointsAtWhatTheRunPanelHas() {
+        let (kept, notes) = RunPreflight.filter([F.port("curl")], helperState: .oldHelperRunning, isAdministrator: true)
+        #expect(kept.isEmpty)
+        #expect(notes == ["Skipped Upgrade curl. MacPorts updates need BrewxPort's helper, and it isn't ready: "
+                          + HelperStateDisplay.runText(for: .oldHelperRunning)])
+        #expect(!(notes.first ?? "").contains("Check again"))
+    }
+
     @Test func helperUnavailableReasonReplacesStateText() {
         let (kept, notes) = RunPreflight.filter([F.port("curl")], helperState: nil, isAdministrator: true,
                                                 helperUnavailableReason: "Not signed.")
@@ -144,7 +183,26 @@ import BrewxPortRun
         let (kept, notes) = RunPreflight.filter([F.formula(), Self.setupStep], helperState: .enabled,
                                                 isAdministrator: false)
         #expect(kept == [F.formula()])
-        #expect(notes == ["Skipped Set up MacPorts: they need an administrator account, and this one isn't."])
+        #expect(notes == ["Skipped Set up MacPorts: it needs an administrator account, and this one isn't."])
+    }
+
+    @Test func helperNoteListsWorkWithoutDoubleAnd() {
+        let system = F.selfUpdate(systemOwned: true)
+        let note = RunPreflight.filter([F.port("curl"), Self.setupStep, system], helperState: .notRegistered,
+                                       isAdministrator: true).notes.first ?? ""
+        #expect(note.contains("MacPorts changes, engine setup steps and the BrewxPort update need BrewxPort's helper"),
+                "\(note)")
+        let plain = RunPreflight.filter([F.port("curl"), system], helperState: .notRegistered, isAdministrator: true)
+            .notes.first ?? ""
+        #expect(plain.contains("MacPorts updates and the BrewxPort update need BrewxPort's helper"), "\(plain)")
+    }
+
+    @Test func standardAccountNoteAgreesWithTheCount() {
+        let system = F.selfUpdate(systemOwned: true)
+        let one = RunPreflight.filter([system], helperState: .enabled, isAdministrator: false).notes
+        #expect(one == ["Skipped Update BrewxPort to 0.9.0: it needs an administrator account, and this one isn't."])
+        let two = RunPreflight.filter([F.cask(), system], helperState: .enabled, isAdministrator: false).notes
+        #expect(two.first?.contains(": they need an administrator account") == true, "\(two)")
     }
 
     @Test func helperNotEnabledDropsSetupStep() {

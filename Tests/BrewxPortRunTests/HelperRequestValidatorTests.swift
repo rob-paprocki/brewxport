@@ -321,10 +321,10 @@ private func expectNotAllowed(_ arguments: [String], sourceLocation: SourceLocat
     // MARK: compatibility
 
     @Test func versionMismatchIsReported() {
-        #expect(HelperCompatibility.check(installed: brewxPortHelperVersion, bundled: brewxPortHelperVersion))
-        #expect(!HelperCompatibility.check(installed: 1, bundled: 2))
-        #expect(!HelperCompatibility.check(installed: 2, bundled: 1))
-        #expect(brewxPortHelperVersion == 2)
+        #expect(HelperCompatibility.check(installed: brewxPortHelperVersion, bundled: brewxPortHelperVersion) == .same)
+        #expect(HelperCompatibility.check(installed: 1, bundled: 2) == .incompatible)
+        #expect(HelperCompatibility.check(installed: 2, bundled: 1) == .incompatible)
+        #expect(brewxPortHelperVersion == 3)
     }
 }
 

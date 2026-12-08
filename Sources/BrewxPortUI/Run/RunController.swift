@@ -14,14 +14,17 @@ public struct RunStepRow: Sendable, Equatable, Identifiable {
     public var state: StepState
     /// The packages the step acts on (`RunStep.refs`).
     public let refs: [PackageRef]
+    /// The step is BrewxPort's own update (`RunStep.selfUpdate`): once it succeeds, BrewxPort restarts.
+    public let isSelfUpdate: Bool
 
     public init(id: Int, title: String, operation: PackageOperation, state: StepState = .waiting,
-                refs: [PackageRef] = []) {
+                refs: [PackageRef] = [], isSelfUpdate: Bool = false) {
         self.id = id
         self.title = title
         self.operation = operation
         self.state = state
         self.refs = refs
+        self.isSelfUpdate = isSelfUpdate
     }
 }
 
@@ -103,8 +106,22 @@ public final class RunController: PasswordPrompting {
             ? "Finished with problems" : "Finished"
     }
 
-    /// True when the helper check left steps out because the helper waits for approval in Login Items. Once the run
-    /// is over, the panel offers Open Login Items under the note (`openLoginItems()`), right where the person reads it.
+    /// BrewxPort's own update is running now. It can't be stopped once it has started, so quitting words itself
+    /// differently (`SelfUpdateCopy.quitAlert`).
+    public var selfUpdateRunning: Bool {
+        isRunning && steps.contains { $0.isSelfUpdate && $0.state == .running }
+    }
+
+    /// The current or last run's BrewxPort update finished with 0: the new copy is in place. False when it failed,
+    /// was skipped or stopped, or the run had none.
+    public var selfUpdateSucceeded: Bool {
+        steps.contains { $0.isSelfUpdate && $0.state == .succeeded }
+    }
+
+    /// True when the helper check left steps out because the helper waits for approval in Login Items, or an older
+    /// helper is still running, which switching BrewxPort off and on there ends
+    /// (`HelperStateDisplay.offersLoginItems`). Once the run is over, the panel offers Open Login Items under the note
+    /// (`openLoginItems()`), right where the person reads it.
     public private(set) var helperNeedsApproval = false
 
     /// What the panel's Open Login Items does: the model's own Open Login Items (System Settings at Login Items), which
@@ -130,6 +147,11 @@ public final class RunController: PasswordPrompting {
     /// Called every time a started run ends, including a run the helper check left with nothing to do. Not called
     /// when `start` returns false.
     @ObservationIgnored public var onRunEnded: (@MainActor () -> Void)?
+
+    /// Called with a run's steps just before its first one starts: after the run's own helper check, so the app can
+    /// stop asking the helper before BrewxPort's own update may swap the bundle (ruling R21) without cutting that
+    /// check short.
+    @ObservationIgnored public var onLaunch: (@MainActor ([RunStep]) -> Void)?
 
     @ObservationIgnored private let executor: (any RunExecuting)?
     @ObservationIgnored private let isAdministrator: AdminCheck
@@ -199,7 +221,7 @@ public final class RunController: PasswordPrompting {
         prepare(runnable, plan: plan, notes: adminNotes)
 
         guard runnable.contains(where: RunPreflight.usesHelper) else {
-            launch(runnable, reason: plan.reason, verify: verify, executor: executor, run: run)
+            launch(runnable, reason: plan.reason(running: runnable), verify: verify, executor: executor, run: run)
             return true
         }
         runTask = Task {
@@ -207,7 +229,7 @@ public final class RunController: PasswordPrompting {
             guard run == generation else { return }
             let (kept, helperNotes) = RunPreflight.filter(runnable, helperState: state, isAdministrator: admin,
                                                           helperUnavailableReason: helperUnavailableReason)
-            helperNeedsApproval = state == .requiresApproval && kept.count < runnable.count
+            helperNeedsApproval = HelperStateDisplay.offersLoginItems(state) && kept.count < runnable.count
             prepare(kept, plan: plan, notes: adminNotes + helperNotes)
             if cancelRequested {
                 apply(.cancelled)
@@ -216,7 +238,7 @@ public final class RunController: PasswordPrompting {
             } else if kept.isEmpty {
                 endRun()
             } else {
-                launch(kept, reason: plan.reason, verify: verify, executor: executor, run: run)
+                launch(kept, reason: plan.reason(running: kept), verify: verify, executor: executor, run: run)
             }
         }
         return true
@@ -238,12 +260,14 @@ public final class RunController: PasswordPrompting {
         self.log = log
         problems = plan.problems + notes
         self.steps = steps.enumerated().map { RunStepRow(id: $0.offset, title: $0.element.title,
-                                                         operation: $0.element.operation, refs: $0.element.refs) }
+                                                         operation: $0.element.operation, refs: $0.element.refs,
+                                                         isSelfUpdate: $0.element.selfUpdate != nil) }
     }
 
     /// Starts the executor at once (so a `cancel()` right after reaches it) and follows its events.
     private func launch(_ steps: [RunStep], reason: String, verify: @escaping InstalledVerifier,
                         executor: any RunExecuting, run: Int) {
+        onLaunch?(steps)
         let events = executor.run(steps, reason: reason, verify: verify)
         runTask = Task {
             for await event in events {

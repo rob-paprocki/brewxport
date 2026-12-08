@@ -1,6 +1,22 @@
 import Foundation
 import BrewxPortCore
 
+/// BrewxPort's own update as a run step: which release, and whether the copy is root-owned (a pkg install), which
+/// only the helper may replace.
+public struct SelfUpdateStep: Sendable, Equatable {
+    public let offer: SelfUpdateOffer
+    public let systemOwned: Bool
+    /// An automatic update of a copy the person owns that was downloaded and verified ahead (ruling R16): the step
+    /// only swaps it in. Nil: the step downloads, verifies and swaps in one go. The helper's path never takes one.
+    public let staged: StagedSelfUpdate?
+
+    public init(offer: SelfUpdateOffer, systemOwned: Bool, staged: StagedSelfUpdate? = nil) {
+        self.offer = offer
+        self.systemOwned = systemOwned
+        self.staged = staged
+    }
+}
+
 /// One command in a run, as an engine's `command(for:…)` built it.
 public struct RunStep: Sendable, Equatable {
     public let engine: EngineID
@@ -39,13 +55,17 @@ public struct RunStep: Sendable, Equatable {
     /// The packages the step acts on, as the person asked for them (`ActionPlanner` sets it), so a run's result can be
     /// read per package. Empty for a step that isn't about named packages (a catalogue refresh, a setup).
     public let refs: [PackageRef]
+    /// Set on BrewxPort's own update (`selfUpdate(_:systemOwned:)`). Its `engine` is only a placeholder, so anything
+    /// that words, groups or changes steps by engine checks this first.
+    public let selfUpdate: SelfUpdateStep?
 
     public init(engine: EngineID, kind: PackageKind = .formula, operation: PackageOperation,
                 spec: CommandSpec, title: String, setupTarget: SetupTarget? = nil, dependsOnPrevious: Bool = false,
                 requiresAllEarlier: Bool = false, verifyInstalled: [PackageRef]? = nil,
                 requiresPassedCheck: Bool = false, userEnvironment: [String: String] = [:], gateGroup: String? = nil,
-                refs: [PackageRef] = []) {
+                refs: [PackageRef] = [], selfUpdate: SelfUpdateStep? = nil) {
         self.refs = refs
+        self.selfUpdate = selfUpdate
         self.dependsOnPrevious = dependsOnPrevious
         self.requiresAllEarlier = requiresAllEarlier
         self.gateGroup = gateGroup
@@ -68,7 +88,21 @@ extension RunStep {
         RunStep(engine: engine, kind: kind, operation: operation, spec: spec, title: title, setupTarget: setupTarget,
                 dependsOnPrevious: dependsOnPrevious, requiresAllEarlier: requiresAllEarlier,
                 verifyInstalled: verifyInstalled, requiresPassedCheck: requiresPassedCheck,
-                userEnvironment: userEnvironment.merging(extra) { own, _ in own }, gateGroup: gateGroup, refs: refs)
+                userEnvironment: userEnvironment.merging(extra) { own, _ in own }, gateGroup: gateGroup, refs: refs,
+                selfUpdate: selfUpdate)
+    }
+
+    /// BrewxPort's own update to `offer`. It launches nothing: `RunSession` installs it in-process for a copy the
+    /// person owns, or through the helper's `replaceApp` for a root-owned one. Its engine is a placeholder Homebrew
+    /// with no packages, and its spec is `/usr/bin/false`, so an executor that launched it would still fail closed.
+    /// `staged`: the person's own copy's update, already downloaded and verified, so the step only swaps it in.
+    public static func selfUpdate(_ offer: SelfUpdateOffer, systemOwned: Bool,
+                                  staged: StagedSelfUpdate? = nil) -> RunStep {
+        RunStep(engine: .homebrew, kind: .formula, operation: .upgrade,
+                spec: CommandSpec(executable: URL(fileURLWithPath: "/usr/bin/false"), arguments: [],
+                                  needsRoot: systemOwned),
+                title: "Update BrewxPort to \(offer.version)",
+                selfUpdate: SelfUpdateStep(offer: offer, systemOwned: systemOwned, staged: staged))
     }
 
     /// A check step on `engine`: launches nothing and asks the run's verifier whether `refs` are installed. Its spec is
@@ -135,6 +169,15 @@ public enum RunRoute: Equatable, Sendable {
     case helper
     /// Through the helper's `setUpEngine`, as root. A "set up this engine" step.
     case helperSetup
+    /// In this process, as the person, through the run's `SelfUpdateInstalling`. BrewxPort's update of a copy the
+    /// person owns: no password.
+    case selfUpdateUser
+    /// Through the helper's `replaceApp`, as root. BrewxPort's update of a root-owned copy.
+    case helperSelfUpdate
+
+    /// True when the step needs the administrator password: everything but the person's own commands and their own
+    /// copy's update.
+    public var needsPassword: Bool { self != .user && self != .selfUpdateUser }
 }
 
 public enum RunRouting {
@@ -142,9 +185,11 @@ public enum RunRouting {
     /// as the user. nb runs as root only for `nb init`, the one step that sets `needsRoot`. MacPorts and mas follow
     /// `needsRoot`. Language engines (npm, pipx, uv, Cargo, Bun, RubyGems, Mint) always run as the user, whatever the
     /// spec says. A step with a `setupTarget` goes to the helper. A check step (`verifyInstalled`) launches nothing,
-    /// so it runs as the user whatever else it says.
+    /// so it runs as the user whatever else it says. BrewxPort's own update goes by who owns the copy, never by its
+    /// placeholder engine.
     public static func route(for step: RunStep) -> RunRoute {
         if step.verifyInstalled != nil { return .user }
+        if let update = step.selfUpdate { return update.systemOwned ? .helperSelfUpdate : .selfUpdateUser }
         if step.setupTarget != nil { return .helperSetup }
         return switch step.engine {
         case .macports: step.spec.needsRoot ? .helper : .user

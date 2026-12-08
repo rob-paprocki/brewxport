@@ -187,9 +187,109 @@ final class FakeHelper: HelperConnecting, @unchecked Sendable {
         }
     }
 
+    /// What `replaceApp` answers, consumed in order; when empty, `(0, nil)`.
+    enum ReplaceResult { case reply(Int32, String?), fail(Error) }
+    var replaceResults: [ReplaceResult] {
+        get { lock.withLock { _replaceResults } }
+        set { lock.withLock { _replaceResults = newValue } }
+    }
+    private var _replaceResults: [ReplaceResult] = []
+    private var _replaceCalls: [(authorization: Data, version: String)] = []
+    var replaceCalls: [(authorization: Data, version: String)] { lock.withLock { _replaceCalls } }
+    /// Called inside each `replaceApp`, before it answers.
+    var onReplace: (@Sendable () -> Void)? {
+        get { lock.withLock { _onReplace } }
+        set { lock.withLock { _onReplace = newValue } }
+    }
+    private var _onReplace: (@Sendable () -> Void)?
+
+    /// Like the live connection, a cancelled calling task drops the call with `CancellationError`.
+    func replaceApp(version: String, authorization: Data,
+                    onOutput: @escaping @Sendable (OutputEvent) -> Void) async throws -> (Int32, String?) {
+        let (result, hook) = lock.withLock { () -> (ReplaceResult, (@Sendable () -> Void)?) in
+            _replaceCalls.append((authorization, version))
+            return (_replaceResults.isEmpty ? .reply(0, nil) : _replaceResults.removeFirst(), _onReplace)
+        }
+        hook?()
+        try Task.checkCancellation()
+        switch result {
+        case .reply(let code, let text):
+            onOutput(.stdout("replace BrewxPort with \(version)"))
+            return (code, text)
+        case .fail(let error): throw error
+        }
+    }
+
+    /// What `restartHelper` answers.
+    var restartReply: Bool {
+        get { lock.withLock { _restartReply } }
+        set { lock.withLock { _restartReply = newValue } }
+    }
+    private var _restartReply = true
+    private var _restartCalls = 0
+    var restartCalls: Int { lock.withLock { _restartCalls } }
+
+    func restartHelper() async -> Bool {
+        lock.withLock {
+            _restartCalls += 1
+            return _restartReply
+        }
+    }
+
     func endAuthorization() async {
         lock.withLock { _endCalls += 1 }
     }
+}
+
+/// Scriptable `SelfUpdateInstalling`: records each offer, calls `onInstall`, logs one line, then throws `error` when
+/// it's set. Like the live installer, a cancelled task stops before the swap.
+final class FakeSelfUpdater: SelfUpdateInstalling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _offers: [SelfUpdateOffer] = []
+    private var _error: SelfUpdateError?
+    private var _onInstall: (@Sendable () -> Void)?
+
+    var offers: [SelfUpdateOffer] { lock.withLock { _offers } }
+    var error: SelfUpdateError? {
+        get { lock.withLock { _error } }
+        set { lock.withLock { _error = newValue } }
+    }
+    var onInstall: (@Sendable () -> Void)? {
+        get { lock.withLock { _onInstall } }
+        set { lock.withLock { _onInstall = newValue } }
+    }
+
+    func install(_ offer: SelfUpdateOffer, log: @Sendable (String) -> Void) async throws(SelfUpdateError) {
+        let (error, hook) = lock.withLock { () -> (SelfUpdateError?, (@Sendable () -> Void)?) in
+            _offers.append(offer)
+            return (_error, _onInstall)
+        }
+        hook?()
+        log("Installing BrewxPort \(offer.version)…")
+        if Task.isCancelled { throw .cantUpdate("The update was stopped before BrewxPort was replaced.") }
+        if let error { throw error }
+    }
+
+    private var _swaps: [StagedSelfUpdate] = []
+    /// Every staged update `swap` was given.
+    var swaps: [StagedSelfUpdate] { lock.withLock { _swaps } }
+
+    func prepare(_ offer: SelfUpdateOffer, log: @Sendable (String) -> Void) async throws(SelfUpdateError)
+        -> StagedSelfUpdate {
+        StagedSelfUpdate(version: offer.version, app: URL(fileURLWithPath: "/nonexistent/unpacked/BrewxPort.app"))
+    }
+
+    /// Like `install`, minus the download: records the staged update, logs one line, throws `error` when it's set.
+    func swap(_ staged: StagedSelfUpdate, log: @Sendable (String) -> Void) async throws(SelfUpdateError) {
+        let error = lock.withLock { () -> SelfUpdateError? in
+            _swaps.append(staged)
+            return _error
+        }
+        log("Installing BrewxPort \(staged.version)…")
+        if let error { throw error }
+    }
+
+    func discard(_ staged: StagedSelfUpdate) {}
 }
 
 /// Hands out scripted answers in order, the last one again once they run out (nil: the user cancelled). Counts

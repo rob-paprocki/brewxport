@@ -49,6 +49,14 @@ enum PlanFixtures {
     static func mas(_ id: String = "497799835") -> RunStep {
         step(.mas, .app, masPath, ["upgrade", id], needsRoot: true, title: "Upgrade \(id)")
     }
+
+    static let offer = SelfUpdateOffer(
+        version: "0.9.0",
+        zip: ReleaseAsset(name: "BrewxPort-0.9.0.zip", url: URL(string: "https://example.invalid/BrewxPort-0.9.0.zip")!,
+                          sha256: String(repeating: "a", count: 64), size: 10),
+        releasePage: URL(string: "https://example.invalid/release")!)
+
+    static func selfUpdate(systemOwned: Bool) -> RunStep { RunStep.selfUpdate(offer, systemOwned: systemOwned) }
 }
 
 @Suite struct ActionPlannerTests {
@@ -702,5 +710,23 @@ enum PlanFixtures {
                 == "BrewxPort needs an administrator password to remove these packages.")
         #expect(reason([F.request(.remove, .mas, .app, "497799835"), F.request(.upgrade, .macports, .port, "curl")])
                 == "BrewxPort needs an administrator password to make these changes.")
+    }
+
+    @Test func reasonSaysItRestarts() {
+        let packages = ActionPlanner.make([F.request(.upgrade, .macports, .port, "curl")], engines: F.engines,
+                                          order: F.order)
+        let base = "BrewxPort needs an administrator password to update these packages."
+        #expect(packages.reason == base)
+        // BrewxPort's update as the password run's last step: the sheet says it restarts.
+        let plan = ActionPlan(steps: packages.steps + [F.selfUpdate(systemOwned: true)], problems: [], notes: [],
+                              reason: packages.reason)
+        #expect(plan.reason == base + " BrewxPort restarts when it's done.")
+        // A plan rebuilt from its own reason (`keepingRuntimes`) says it once.
+        let rebuilt = ActionPlan(steps: plan.steps, problems: plan.problems, notes: plan.notes, reason: plan.reason)
+        #expect(rebuilt.reason == plan.reason)
+        // A run the preflight left without the update doesn't promise a restart.
+        #expect(plan.reason(running: packages.steps) == base)
+        #expect(plan.reason(running: plan.steps) == plan.reason)
+        #expect(packages.reason(running: packages.steps) == base)
     }
 }

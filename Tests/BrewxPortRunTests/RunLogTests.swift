@@ -6,6 +6,8 @@ import BrewxPortCore
 @Suite struct RunLogTests {
     @Test func helperRowOffersLoginItemsOnlyWhenApprovalIsNeeded() {
         #expect(HelperStateDisplay.offersLoginItems(.requiresApproval))
+        // An older helper still running goes away with a switch in Login Items too.
+        #expect(HelperStateDisplay.offersLoginItems(.oldHelperRunning))
         for state: HelperState? in [nil, .notRegistered, .enabled, .outdated, .failed("x")] {
             #expect(!HelperStateDisplay.offersLoginItems(state))
         }
@@ -65,6 +67,13 @@ import BrewxPortCore
         log.apply(.started(2))
         #expect(log.lines.map(\.text) == ["Installing nanobrew: ripgrep", "Finished nanobrew: ripgrep.",
                                           "Removing nanobrew: fd", "Updating nanobrew: jq"])
+    }
+
+    @Test func selfUpdateIsLoggedByItsTitleAlone() {
+        var log = RunLog(steps: [Steps.selfUpdate(systemOwned: false)])
+        log.apply(.started(0))
+        log.apply(.finished(0, 0))
+        #expect(log.lines.map(\.text) == ["Update BrewxPort to 0.9.0", "Finished Update BrewxPort to 0.9.0."])
     }
 
     @Test func checkStepIsLoggedByItsTitleAlone() {

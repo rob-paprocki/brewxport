@@ -52,6 +52,16 @@ import Foundation
         #expect(LaunchMode.parse([Self.program, "--demo-bundle", "inventory"]) == .normal)
     }
 
+    @Test func afterUpdateFlagsParse() {
+        #expect(LaunchMode.afterUpdate([Self.program, "--after-update"]) == .quiet)
+        #expect(LaunchMode.afterUpdate([Self.program, "--after-update-window"]) == .window)
+        #expect(LaunchMode.afterUpdate([Self.program, "--after-update", "--after-update-window"]) == .window)
+        #expect(LaunchMode.afterUpdate([Self.program]) == nil)
+        #expect(LaunchMode.afterUpdate(["--after-update"]) == nil)
+        // The flags don't change the launch mode.
+        #expect(LaunchMode.parse([Self.program, "--after-update"]) == .normal)
+    }
+
     /// The launch event the way loginwindow sends it: an open-application event whose property data says "login item".
     static func openEvent(_ property: NSAppleEventDescriptor?,
                           eventID: AEEventID = AEEventID(kAEOpenApplication)) -> NSAppleEventDescriptor {

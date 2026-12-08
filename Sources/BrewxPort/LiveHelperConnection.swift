@@ -1,15 +1,9 @@
 import Foundation
+import os
 import BrewxPortCore
 import BrewxPortRun
 
-/// A helper call that failed for a reason other than the authorization. Its text is what the log shows.
-struct LiveHelperError: Error, CustomStringConvertible {
-    let description: String
-
-    static func unreachable(_ error: Error) -> LiveHelperError {
-        LiveHelperError(description: "Couldn't reach BrewxPort's helper: \(error.localizedDescription)")
-    }
-}
+private let connectionLog = Logger(subsystem: "com.brewxport.app", category: "helper")
 
 /// The app's end of the BrewxPortHelper XPC connection.
 ///
@@ -24,6 +18,7 @@ struct LiveHelperError: Error, CustomStringConvertible {
 ///   version isn't the bundled one. That call launches the helper, which installs the `com.brewxport.run`
 ///   definition at start (R8/R18), before `AppAuthorization.acquire` asks authd for the right. `acquire` blocks
 ///   in authd, so it runs on a private dispatch queue, never on Swift's cooperative pool.
+/// - `restartHelper` is the one call that skips the version check: it's for a helper older than the app.
 final class LiveHelperConnection: HelperConnecting, VersionReporting, @unchecked Sendable {
     private let helperRequirement: String
     private let lock = NSLock()
@@ -77,7 +72,7 @@ final class LiveHelperConnection: HelperConnecting, VersionReporting, @unchecked
             throw LiveHelperError(description:
                 "BrewxPort's helper didn't answer within \(timedOut.timeout.components.seconds) seconds. Click Check again.")
         }
-        guard HelperCompatibility.check(installed: installed, bundled: brewxPortHelperVersion) else {
+        guard HelperCompatibility.check(installed: installed, bundled: brewxPortHelperVersion) == .same else {
             throw LiveHelperError(description: "BrewxPort's helper is out of date. Click Check again.")
         }
     }
@@ -164,6 +159,70 @@ final class LiveHelperConnection: HelperConnecting, VersionReporting, @unchecked
         throw LiveHelperError(description: text)
     }
 
+    /// Same wiring as `setUpEngine`, except that a refusal other than the authorization comes back as `(-1, text)`
+    /// for the run to show.
+    func replaceApp(version: String, authorization: Data,
+                    onOutput: @escaping @Sendable (OutputEvent) -> Void) async throws -> (Int32, String?) {
+        let connection = current()
+        sink.attach(onOutput)
+        defer { sink.detach() }
+        let once = Once<(Int32, String?)>()
+        let (code, text) = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                once.install(continuation)
+                guard let helper = proxy(connection, once) else { return }
+                helper.replaceApp(authorization: authorization, version: version) { code, text in
+                    once.resume(.success((code, text)))
+                }
+            }
+        } onCancel: { [handle = ConnectionHandle(connection: connection)] in
+            handle.connection.invalidate()
+            once.resume(.failure(CancellationError()))
+        }
+        if code == -1, text == HelperError.notAuthorized.message { throw HelperError.notAuthorized }
+        return (code, text)
+    }
+
+    /// The helper exits about half a second after it replies, and until then launchd would hand a new connection
+    /// to the old process. So after a yes this waits (up to `BrewxPortTimeouts.helperCall`) for the connection to be
+    /// interrupted by that exit, and only then returns; the caller's next call reaches the new binary.
+    func restartHelper() async -> Bool {
+        let connection = current()
+        let handle = ConnectionHandle(connection: connection)
+        let restarting: Bool
+        do {
+            restarting = try await firstResult(within: BrewxPortTimeouts.helperCall) { [self] in
+                try await askRestart(handle.connection)
+            }
+        } catch {
+            return false
+        }
+        guard restarting else { return false }
+        let deadline = ContinuousClock.now + BrewxPortTimeouts.helperCall
+        while isCurrent(connection), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
+    }
+
+    private func askRestart(_ connection: NSXPCConnection) async throws -> Bool {
+        let once = Once<Bool>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                once.install(continuation)
+                guard let helper = proxy(connection, once) else { return }
+                helper.restart { once.resume(.success($0)) }
+            }
+        } onCancel: {
+            once.resume(.failure(CancellationError()))
+        }
+    }
+
+    /// Whether `connection` is still the one calls go through (the interruption handler drops it).
+    private func isCurrent(_ connection: NSXPCConnection) -> Bool {
+        lock.withLock { self.connection === connection }
+    }
+
     // MARK: Connection
 
     private func current() -> NSXPCConnection {
@@ -194,9 +253,16 @@ final class LiveHelperConnection: HelperConnecting, VersionReporting, @unchecked
         if invalidate { dropped?.invalidate() }
     }
 
+    /// Every failed call logs the XPC error's domain and code (public), so a VM round can tell which one NSXPC uses
+    /// for a helper whose program file is gone (R19).
     private func proxy<T>(_ connection: NSXPCConnection, _ once: Once<T>) -> BrewxPortHelperProtocol? {
         let object = connection.remoteObjectProxyWithErrorHandler { error in
-            once.resume(.failure(LiveHelperError.unreachable(error)))
+            let failure = LiveHelperError.unreachable(error)
+            connectionLog.error("""
+                helper call failed: \(HelperCallFailure.summary(of: error), privacy: .public), read as \
+                \(String(describing: failure.failure), privacy: .public)
+                """)
+            once.resume(.failure(failure))
         }
         guard let helper = object as? BrewxPortHelperProtocol else {
             once.resume(.failure(LiveHelperError(description: "BrewxPort's helper connection has the wrong interface.")))

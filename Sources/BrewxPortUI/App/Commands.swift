@@ -33,6 +33,11 @@ public struct BrewxPortCommands: Commands {
             Button(model?.quitTitle ?? "Quit BrewxPort") { MenuBarItems.quit(model: model) }
                 .keyboardShortcut("q")
         }
+        // Right under About BrewxPort: the answer comes in an alert (`checkForBrewxPortUpdatesWithAlert`).
+        CommandGroup(after: .appInfo) {
+            Button(SelfUpdateCopy.checkCommand) { check() }
+                .disabled(model?.canCheckForBrewxPortUpdates != true)
+        }
         // BrewxPort has one window, so File has no New; it opens and exports bundles instead.
         CommandGroup(replacing: .newItem) {
             Button("Open Bundle…") { model?.showOpenPanel() }
@@ -82,6 +87,11 @@ public struct BrewxPortCommands: Commands {
                 .keyboardShortcut(.delete)
                 .disabled(model?.canRemoveSelection != true)
         }
+    }
+
+    private func check() {
+        guard let model else { return }
+        Task { await model.checkForBrewxPortUpdatesWithAlert() }
     }
 
     private func export(_ kind: ExportKind) {

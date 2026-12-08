@@ -18,10 +18,19 @@ public struct ReleaseAsset: Sendable, Equatable {
 public struct GitHubRelease: Sendable {
     public var tag: String
     public var assets: [ReleaseAsset]
+    /// GitHub's own flags; self-update never offers a pre-release or a draft.
+    public var prerelease: Bool
+    public var draft: Bool
+    /// The release's web page, shown as "what's new".
+    public var htmlURL: URL?
 
-    public init(tag: String, assets: [ReleaseAsset]) {
+    public init(tag: String, assets: [ReleaseAsset], prerelease: Bool = false, draft: Bool = false,
+                htmlURL: URL? = nil) {
         self.tag = tag
         self.assets = assets
+        self.prerelease = prerelease
+        self.draft = draft
+        self.htmlURL = htmlURL
     }
 
     /// Downloads may only come from GitHub itself, over HTTPS.
@@ -38,27 +47,34 @@ public struct GitHubRelease: Sendable {
         }
         var tag_name: String
         var assets: [Asset]
+        var prerelease: Bool?
+        var draft: Bool?
+        var html_url: String?
     }
 
     /// Assets without a `sha256:` digest are dropped, and so are assets whose download URL isn't HTTPS on an allowed
     /// host. One odd asset doesn't spoil the release; choosing an asset still fails (`noAsset`) when the one needed
-    /// was dropped.
-    public static func decode(_ data: Data) throws -> GitHubRelease {
+    /// was dropped. `allowFileAssets` is for the test feed only: it lets `file://` asset URLs through.
+    public static func decode(_ data: Data, allowFileAssets: Bool = false) throws -> GitHubRelease {
         let wire = try JSONDecoder().decode(Wire.self, from: data)
         var assets: [ReleaseAsset] = []
         for item in wire.assets {
-            guard let url = URL(string: item.browser_download_url),
-                  url.scheme?.lowercased() == "https",
-                  let host = url.host?.lowercased(),
-                  allowedHosts.contains(host)
-            else { continue }
+            guard let url = URL(string: item.browser_download_url) else { continue }
+            let local = allowFileAssets && url.isFileURL
+            if !local {
+                guard url.scheme?.lowercased() == "https",
+                      let host = url.host?.lowercased(),
+                      allowedHosts.contains(host)
+                else { continue }
+            }
             let prefix = "sha256:"
             guard let digest = item.digest, digest.hasPrefix(prefix) else { continue }
             let hex = String(digest.dropFirst(prefix.count)).lowercased()
             guard hex.count == 64, hex.allSatisfy({ $0.isHexDigit }) else { continue }
             assets.append(ReleaseAsset(name: item.name, url: url, sha256: hex, size: item.size))
         }
-        return GitHubRelease(tag: wire.tag_name, assets: assets)
+        return GitHubRelease(tag: wire.tag_name, assets: assets, prerelease: wire.prerelease ?? false,
+                             draft: wire.draft ?? false, htmlURL: wire.html_url.flatMap { URL(string: $0) })
     }
 
     /// The installer for `target` on `host`.

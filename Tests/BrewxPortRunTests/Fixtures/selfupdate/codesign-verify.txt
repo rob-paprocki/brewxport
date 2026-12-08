@@ -1,0 +1,5 @@
+--prepared:/STAGING/BrewxPort.app/Contents/MacOS/brewxport-askpass
+--validated:/STAGING/BrewxPort.app/Contents/MacOS/brewxport-askpass
+/STAGING/BrewxPort.app: valid on disk
+/STAGING/BrewxPort.app: satisfies its Designated Requirement
+exit=0

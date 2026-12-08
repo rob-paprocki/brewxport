@@ -136,6 +136,40 @@ public enum RunOrigin: Sendable { case user, background }
     /// BrewxPort is the active app with the main window key, so the sheet gets the keyboard. It never puts the window
     /// over another app the way `openMainWindow` does. The app sets it; nil counts as false, so nothing shows.
     @ObservationIgnored public var presentForPassword: (@MainActor () async -> Bool)?
+    /// The bundle the relauncher opens after a run that updated BrewxPort: this copy's own, which the update replaced
+    /// in place. Tests replace it.
+    @ObservationIgnored var appBundle: URL = Bundle.main.bundleURL
+    /// Quits after such a run, the usual way (`MenuBarItems.quit`), so a sheet that would hold AppKit's quit goes
+    /// first. Tests replace it so they never quit.
+    @ObservationIgnored var terminate: @MainActor (BrewxPortAppModel) -> Void = { MenuBarItems.quit(model: $0) }
+    /// The notice when BrewxPort was updated but neither way of opening the new copy worked.
+    static let relaunchNoticeID = "brewxport-updated"
+    /// How long that notice gets to reach macOS before BrewxPort quits: posting hands it over without waiting. Tests
+    /// replace it.
+    @ObservationIgnored var quitNoticePause: @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+
+    /// A newer BrewxPort, as the last check found it, and where this copy updates from. Nil when there's none, or
+    /// when this copy never updates itself (`Services.canSelfUpdate`).
+    public internal(set) var selfUpdate: SelfUpdateState?
+    /// "BrewxPort was updated to 0.9.0.", shown once on Updates after a restart for an update, until it is dismissed.
+    public internal(set) var updatedNote: String?
+    /// The version checks compare against: this copy's own. Tests replace it.
+    @ObservationIgnored var runningVersion = BundleFile.appVersion(Bundle.main.infoDictionary)
+    /// Reads the `CFBundleShortVersionString` of the bundle at a URL (ruling R15), from its Info.plist file itself:
+    /// `Bundle(url:)` for the running copy's own path would answer from the dictionary it read at launch, the old
+    /// version. Tests replace it.
+    @ObservationIgnored var installedAppVersion: @Sendable (URL) -> String? = {
+        HelperAppReplacer.bundleVersion($0.path)
+    }
+    /// The BrewxPort update the current (or last) run carries, as it was planned; nil when it has none.
+    @ObservationIgnored private(set) var runSelfUpdate: SelfUpdateStep?
+    /// The versions whose update step ran this launch (or whose automatic run started). An automatic update never
+    /// tries one of them again: a failure would otherwise start it over and over. The person's Update still can.
+    @ObservationIgnored var selfUpdateTried: Set<String> = []
+    /// BrewxPort is quitting to open its updated copy: no run starts in the moment before it does.
+    @ObservationIgnored private(set) var quittingForUpdate = false
+    /// A run with BrewxPort's own update launched and hasn't ended (`runLaunching`).
+    @ObservationIgnored private var selfUpdateLaunched = false
 
     /// The lists `package(for:)` looks in, in order: Updates, then Installed, then Discover.
     @ObservationIgnored var packageSources: [PackageListState] = []
@@ -205,6 +239,7 @@ public enum RunOrigin: Sendable { case user, background }
         // Every run end reloads the lists, a run that ran nothing included (the helper check or the preflight
         // can leave nothing to do, and a refresh asked for during the run must still happen).
         run.onRunEnded = { [weak self] in self?.runEnded() }
+        run.onLaunch = { [weak self] steps in self?.runLaunching(steps) }
         run.onOpenLoginItems = { [weak self] in self?.openLoginItems() }
         run.onPasswordSheetClosed = { [weak self] in self?.openPendingFile() }
         bundles.connect(self)
@@ -244,6 +279,7 @@ public enum RunOrigin: Sendable { case user, background }
     public func start() {
         guard !started else { return }
         started = true
+        loadUpdatedNote()
         checkEnginesAgain()
         if !services.isDemo, services.helper != nil {
             let call: HelperCall = services.isAdministrator() == false ? .refresh : .ensure
@@ -392,9 +428,13 @@ public enum RunOrigin: Sendable { case user, background }
     }
 
     /// Coming back from System Settings: read the helper's state once, if the setup is waiting for it or the helper
-    /// still needs approval (the sidebar's Helper row would otherwise keep saying so until the next run checks).
+    /// still needs approval (the sidebar's Helper row would otherwise keep saying so until the next run checks), or
+    /// an older helper was still running and the person may have just switched BrewxPort off and on in Login Items.
+    /// That last one isn't polled: each read of it may take up to about 26 seconds
+    /// (`HelperRegistration.staleHelperWait`).
     private func appBecameActive() {
-        guard services.helper != nil, setup.stage == .needsHelperApproval || helperAwaitsApproval,
+        guard services.helper != nil,
+              setup.stage == .needsHelperApproval || helperAwaitsApproval || helperState == .oldHelperRunning,
               !checkingHelper else { return }
         Task { _ = await helper(.refresh) }
     }
@@ -404,10 +444,14 @@ public enum RunOrigin: Sendable { case user, background }
         helperPagePoll = nil
     }
 
-    /// "Check again": `HelperManaging.refresh()`, which only reads. Ignored during a run or another helper call.
+    /// "Check again": `HelperManaging.ensureRegistered()` (ruling R20), so a helper that isn't registered, as after the
+    /// person switched BrewxPort off and on in Login Items when a register had been refused, is registered again; it
+    /// never unregisters. A standard account only reads, as at launch: registering asks for an administrator.
+    /// Ignored during a run or another helper call.
     public func checkHelper() {
         guard mayTouchHelper else { return }
-        Task { _ = await helper(.refresh) }
+        let call: HelperCall = services.isAdministrator() == false ? .refresh : .ensure
+        Task { _ = await helper(call) }
     }
 
     /// "Reinstall helper". Ignored during a run, and while another helper call is in flight, so the click is never
@@ -432,11 +476,28 @@ public enum RunOrigin: Sendable { case user, background }
         services.helper != nil && !checkingHelper && !run.isRunning
     }
 
+    /// From the moment a run with BrewxPort's own update launches until BrewxPort quits, the bundle on disk may already
+    /// be the new copy. Then nothing may ask the helper: the helper would check this process against a program file
+    /// that's gone, and this process the helper (ruling R19). The swap is the old copy's last helper step; the
+    /// relaunched copy asks instead. An update that ended without a swap stops counting when its run ends.
+    private var bundleMayBeSwapped: Bool { quittingForUpdate || selfUpdateLaunched }
+
+    /// Ruling R21: a run with BrewxPort's own update is launching, after its own helper check and before its first
+    /// step. From now on no helper call starts (`bundleMayBeSwapped`), and one already waiting on the helper (coming
+    /// back to the app reads an older helper for up to about 26 seconds) stops connecting
+    /// (`HelperManaging.setSelfUpdateUnderway`). The person's Update doesn't wait for it.
+    private func runLaunching(_ steps: [RunStep]) {
+        guard steps.contains(where: { $0.selfUpdate != nil }) else { return }
+        selfUpdateLaunched = true
+        services.helper?.setSelfUpdateUnderway(true)
+    }
+
     /// One helper call at a time, so `checkingHelper` and `helperState` follow every call, the run's included.
     /// An ensure that finds a registration (ensure or reinstall) in flight takes its answer; one that finds a
     /// read-only refresh in flight waits for it and then registers.
     private func helper(_ kind: HelperCall) async -> HelperState? {
         guard let manager = services.helper else { return nil }
+        guard !bundleMayBeSwapped else { return helperState }
         while let flight = helperFlight {
             let state = await flight.task.value
             if kind != .ensure || flight.kind != .refresh { return state }
@@ -861,18 +922,19 @@ public enum RunOrigin: Sendable { case user, background }
     }
 
     /// Something modal is up: the password sheet, the uninstall sheet, the open panel, the export review sheet,
-    /// the save panel, the move sheet, the setup sheet, the one-time background sheet or the warning before a runtime
-    /// update (`runtimeWarning`). The menu's Open Bundle,
-    /// exports and package items are off meanwhile, no run starts (the menu bar's and automatic ones included), and a
-    /// file the Finder opens waits until it's gone (`openFromFinder`). The move sheet's own Move button doesn't check
-    /// this (`MoveModel.confirm`), and the sheet is gone once the move runs; nor does the setup sheet's own Set up
-    /// button (`canSetUpEngines`).
+    /// the save panel, the move sheet, the setup sheet, the one-time background sheet, the warning before a runtime
+    /// update (`runtimeWarning`) or Check for BrewxPort Updates…'s alert (`showingSelfUpdateCheckAlert`). The menu's
+    /// Open Bundle, exports and package items are off meanwhile, no run starts (the menu bar's and automatic ones
+    /// included), and a file the Finder opens waits until it's gone (`openFromFinder`). The move sheet's own Move
+    /// button doesn't check this (`MoveModel.confirm`), and the sheet is gone once the move runs; nor does the setup
+    /// sheet's own Set up button (`canSetUpEngines`).
     public var modalUp: Bool { modalUpBesidesSetup || setup.sheetShown }
 
     /// `modalUp`, less the setup sheet.
     private var modalUpBesidesSetup: Bool {
         run.showingPasswordSheet || confirmingRemoval || showingOpenPanel || exportReview != nil
             || exportToSave != nil || move.sheetShown || showingBackgroundIntro || runtimeWarning != nil
+            || showingSelfUpdateCheckAlert
     }
 
     /// True while the uninstall sheet is up (checking or showing its plan). The menu's Find, Refresh and package items
@@ -908,32 +970,36 @@ public enum RunOrigin: Sendable { case user, background }
     /// confirms the warning (`confirmRuntimeUpdate`). While the holds are still being worked out, the warning fails
     /// closed (`warningBefore`), and a `.background` run that could need it starts nothing and asks nothing. Automatic
     /// updates never take one.
+    ///
+    /// `selfUpdate`: BrewxPort's own update goes in the same run, as its last step (the run ends straight after the
+    /// swap), with or without `requests`.
     @discardableResult
-    public func installRequests(_ requests: [ActionRequest], origin: RunOrigin = .user) -> Bool {
-        guard canRun, !busy, !modalUp, !requests.isEmpty else { return false }
+    public func installRequests(_ requests: [ActionRequest], origin: RunOrigin = .user,
+                                selfUpdate: SelfUpdateStep? = nil) -> Bool {
+        guard canRun, !busy, !modalUp, !requests.isEmpty || selfUpdate != nil else { return false }
         if let warning = warningBefore(requests) {
             if origin == .background, updates.pruning { return false }
             runtimeWarning = warning
             return false
         }
-        return proceed(requests, origin: origin)
+        return proceed(requests, origin: origin, selfUpdate: selfUpdate)
     }
 
     /// `installRequests` once any runtime warning was answered.
     @discardableResult
-    func proceed(_ requests: [ActionRequest], origin: RunOrigin) -> Bool {
-        guard canRun, !busy, !modalUp, !requests.isEmpty else { return false }
+    func proceed(_ requests: [ActionRequest], origin: RunOrigin, selfUpdate: SelfUpdateStep? = nil) -> Bool {
+        guard canRun, !busy, !modalUp, !requests.isEmpty || selfUpdate != nil else { return false }
         let casks = requests.filter { $0.operation == .install }.map(\.package.id)
             .filter { $0.engine == .nanobrew && $0.kind == .cask }
         guard !casks.isEmpty else {
-            return startRun(requests, caskRoutes: [:], origin: origin)
+            return startRun(requests, caskRoutes: [:], origin: origin, selfUpdate: selfUpdate)
         }
         preparing = true
         Task {
             let routes = await caskRoutes(for: casks)
             preparing = false
             guard !run.isRunning else { return }
-            startRun(requests, caskRoutes: routes, origin: origin)
+            startRun(requests, caskRoutes: routes, origin: origin, selfUpdate: selfUpdate)
         }
         return true
     }
@@ -960,9 +1026,17 @@ public enum RunOrigin: Sendable { case user, background }
     /// A background run that the account check would leave empty (a standard account and only steps that need an
     /// administrator) never reaches the run controller, whose refusal would show the panel and replace the last log.
     @discardableResult
-    private func startRun(_ requests: [ActionRequest], caskRoutes: [PackageRef: CaskRoute], origin: RunOrigin) -> Bool {
-        let plan = keepingRuntimes(ActionPlanner.make(requests, engines: services.engines, order: engineOrder,
+    private func startRun(_ requests: [ActionRequest], caskRoutes: [PackageRef: CaskRoute], origin: RunOrigin,
+                          selfUpdate: SelfUpdateStep? = nil) -> Bool {
+        var plan = keepingRuntimes(ActionPlanner.make(requests, engines: services.engines, order: engineOrder,
                                                       caskRoutes: caskRoutes))
+        if let selfUpdate {
+            // Rebuilt through `ActionPlan.init`, which adds that BrewxPort restarts to the password sheet's reason.
+            let step = RunStep.selfUpdate(selfUpdate.offer, systemOwned: selfUpdate.systemOwned,
+                                          staged: selfUpdate.staged)
+            plan = ActionPlan(steps: plan.steps + [step], problems: plan.problems, notes: plan.notes,
+                              reason: requests.isEmpty ? SelfUpdateCopy.passwordReason : plan.reason)
+        }
         if origin == .background,
            RunPreflight.filter(plan.steps, helperState: .enabled, isAdministrator: services.isAdministrator()).steps
                .isEmpty {
@@ -1043,10 +1117,12 @@ public enum RunOrigin: Sendable { case user, background }
 
     /// True when a run started; only then does `origin` become `lastRunOrigin`. Every run goes through here, so a
     /// user's setup, uninstall or move after a background run brings the window back again. `verify` answers the
-    /// plan's check steps (only a move has any).
+    /// plan's check steps (only a move has any). Nothing starts once BrewxPort is quitting for its updated copy: the
+    /// run would hold the quit up, or be cut off by it.
     @discardableResult
     func start(_ plan: ActionPlan, origin: RunOrigin = .user,
                        verify: @escaping InstalledVerifier = RunSession.failClosed) -> Bool {
+        guard !quittingForUpdate else { return false }
         let didStart: Bool
         if services.isDemo {
             didStart = run.start(plan, verify: verify) { .enabled }
@@ -1056,7 +1132,10 @@ public enum RunOrigin: Sendable { case user, background }
             didStart = run.start(plan, verify: verify) { [weak self] in await self?.helper(.ensure) }
         }
         // The run ends later, from a task, so its end always sees this.
-        if didStart { lastRunOrigin = origin }
+        if didStart {
+            lastRunOrigin = origin
+            runSelfUpdate = plan.steps.lazy.compactMap(\.selfUpdate).first
+        }
         return didStart
     }
 
@@ -1170,6 +1249,13 @@ public enum RunOrigin: Sendable { case user, background }
     @ObservationIgnored var listLockRetrySleep: @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
 
     private func runEnded() {
+        noteSelfUpdateTried()
+        if relaunchedAfterSelfUpdate() { return }
+        if selfUpdateLaunched {
+            // No swap (BrewxPort would be quitting): the helper may be asked again.
+            selfUpdateLaunched = false
+            services.helper?.setSelfUpdateUnderway(false)
+        }
         setup.runEnded()
         runtimeChangesEnded()
         // A setup may have put a new bin folder on the login shell's PATH: the reload and the engine check read it.
@@ -1184,6 +1270,86 @@ public enum RunOrigin: Sendable { case user, background }
         }
         checkUpdatesTookEffect()
         for observer in runEndedObservers { observer() }
+    }
+
+    /// After a run whose BrewxPort update succeeded, the new copy is already in place, and the old code must not go on
+    /// running from it: BrewxPort opens the new copy and quits at once (the run has ended, so quitting doesn't ask).
+    /// The window comes back with it when the person started the run (their Update, or the password run they
+    /// answered) or it was showing; a background run with the window closed comes back in the menu bar only. True
+    /// when BrewxPort is quitting, so nothing else of the run's end happens. A failed, skipped or stopped update, or
+    /// no relauncher (the demo, tests), leaves BrewxPort running.
+    ///
+    /// It quits whatever happens next: when the relaunch can't start, a new copy is opened at once instead; when that
+    /// fails too, a notice asks the person to open BrewxPort again. Staying would leave the old code running against
+    /// the new bundle (its helper and askpass included).
+    ///
+    /// Ruling R14: the background updater first tells what the run's packages came to (the password run that ended
+    /// with BrewxPort's update), and nothing new starts from then on (`quittingForUpdate`). A notice gets a moment to
+    /// reach macOS before BrewxPort quits.
+    private func relaunchedAfterSelfUpdate() -> Bool {
+        guard let relauncher = services.relauncher, selfUpdateInPlace() else { return false }
+        quittingForUpdate = true
+        let app = appBundle
+        let openWindow = lastRunOrigin == .user || mainWindowShowing
+        let told = background.runEndedBeforeRelaunch()
+        do {
+            try relauncher.relaunch(app: app, openWindow: openWindow)
+            guard told else {
+                terminate(self)
+                return true
+            }
+            Task {
+                await quitNoticePause(.seconds(1))
+                terminate(self)
+            }
+        } catch {
+            ModelLog.error("BrewxPort couldn't start its relaunch after the update: \(String(describing: error))")
+            Task {
+                var noticed = told
+                do {
+                    try await relauncher.openNewInstance(app: app, openWindow: openWindow)
+                } catch {
+                    ModelLog.error("BrewxPort couldn't open its updated copy: \(String(describing: error))")
+                    services.notifier.post(id: Self.relaunchNoticeID, title: SelfUpdateCopy.updatedTitle,
+                                           body: SelfUpdateCopy.openAgain, target: .updates)
+                    noticed = true
+                }
+                if noticed { await quitNoticePause(.seconds(1)) }
+                terminate(self)
+            }
+        }
+        return true
+    }
+
+    /// The run's BrewxPort update put the new copy in place: its step succeeded, or its swap failed as far as the run
+    /// knows, yet the installed copy is now the offered version. Then the swap happened after all, and the old code
+    /// must not run on over the new bundle. For a root-owned copy the helper's reply was lost (ruling R15); for the
+    /// person's own copy `replaceItemAt` threw after it had exchanged the two apps (ruling R23).
+    private func selfUpdateInPlace() -> Bool {
+        if run.selfUpdateSucceeded { return true }
+        guard let update = runSelfUpdate else { return false }
+        let reportedFailed = run.steps.contains { row in
+            guard row.isSelfUpdate else { return false }
+            switch row.state {
+            case .failed, .stopped: return true
+            case .waiting, .running, .succeeded, .skipped: return false
+            }
+        }
+        return reportedFailed && installedAppVersion(appBundle) == update.offer.version
+    }
+
+    /// The version of an update step that ran in the run that ended, whatever came of it, so automatic updates don't
+    /// try it again (`selfUpdateTried`).
+    private func noteSelfUpdateTried() {
+        guard let update = runSelfUpdate else { return }
+        let ran = run.steps.contains { row in
+            guard row.isSelfUpdate else { return false }
+            switch row.state {
+            case .succeeded, .failed, .stopped: return true
+            case .waiting, .running, .skipped: return false
+            }
+        }
+        if ran { selfUpdateTried.insert(update.offer.version) }
     }
 
     /// The packages the last run was asked to update, by ref with the name to show and the version it was to get. Set
@@ -1453,6 +1619,11 @@ public enum RunOrigin: Sendable { case user, background }
     /// "BrewxPort now checks for updates" is up on the window: shown once (`BackgroundSettings.introShown`), to new
     /// installs and upgraders alike, when `backgroundIntroDue`. It counts as modal while it's up.
     public private(set) var showingBackgroundIntro = false
+
+    /// The answer to BrewxPort > Check for BrewxPort Updates… is up: an app-modal alert, which can be up with the
+    /// window closed (`checkForBrewxPortUpdatesWithAlert`). It counts as modal while it's up, so BrewxPort's own
+    /// automatic update doesn't restart BrewxPort under it (ruling R24).
+    public internal(set) var showingSelfUpdateCheckAlert = false { didSet { openPendingFile() } }
 
     /// The one-time sheet can show now. It hasn't been shown yet, and checks are on (with Never there's nothing to
     /// announce). The window is open: a login launch has none, and the sheet waits for it rather than holding

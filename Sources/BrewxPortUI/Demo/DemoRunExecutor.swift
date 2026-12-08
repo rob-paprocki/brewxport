@@ -78,7 +78,7 @@ public final class DemoRunExecutor: RunExecuting {
 
     private func perform(_ steps: [RunStep], reason: String, verify: @escaping InstalledVerifier,
                          _ emit: @escaping @Sendable (RunEvent) -> Void) async -> Ending {
-        if steps.contains(where: { RunRouting.route(for: $0) != .user }) {
+        if steps.contains(where: { RunRouting.route(for: $0).needsPassword }) {
             emit(.needsPassword)
             guard let secret = await provider.password(reason: reason, previousAttemptFailed: false) else {
                 return .cancelled

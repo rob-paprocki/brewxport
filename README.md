@@ -134,13 +134,31 @@ The three modes:
 
 Automatic updates leave out a package when updating it would also update one you ignored or skipped. Homebrew and MacPorts bring a package's out-of-date dependencies along when they update it, and Homebrew also updates the out-of-date packages that depend on it. If you ignore or skip an update, an automatic run also leaves out the packages that depend on it and the packages it depends on. Those get their own notification, "N updates need your attention", and stay on Updates for you to run.
 
-If you cancel the password sheet or stop an automatic run, nothing updates by itself until the next scheduled check, password-free updates included. Check Now still checks and notifies. A failed update is tried again at the next check. Scheduled checks and automatic updates wait while the Mac is on battery below 20% or in Low Power Mode. If a check came due while BrewxPort wasn't running, it checks soon after you open it.
+If you cancel the password sheet or stop an automatic run, nothing updates by itself until the next scheduled check, password-free updates included. Check Now still checks and notifies. A failed package update is tried again at the next check. If BrewxPort's own update fails, it isn't tried again by itself until BrewxPort next opens, but you can still click Update. Scheduled checks and automatic updates wait while the Mac is on battery below 20% or in Low Power Mode. If a check came due while BrewxPort wasn't running, it checks soon after you open it.
 
 MacPorts only learns about new versions when its catalogue is refreshed, and that needs your password. Every MacPorts update run refreshes it first with `port selfupdate`, which may update MacPorts itself. If that step fails, the upgrades are skipped and the run log says why. Until a refresh happens, checks show only what MacPorts already knows about. Refresh MacPorts… does just the refresh, from the menu bar menu or the Updates page.
 
 Each check, scheduled or Check Now, runs `brew update` before it looks for updates, so new versions from third-party taps count too. That can update Homebrew itself in any mode, Notify me included; to stop it, set Check for updates to Never. While it runs, Updates says it's checking and Update stays off, and a check waits while you have a sheet open or an export going.
 
 To turn all of this off, set Settings > Check for updates to Never. BrewxPort then quits when you close its window, as before. With checks on, Quit BrewxPort (stops update checks) really quits.
+
+## BrewxPort updates itself
+
+BrewxPort checks GitHub for its own updates. Every update check, scheduled or Check Now, asks for the latest release of `rob-paprocki/brewxport`. BrewxPort > Check for BrewxPort Updates… asks on demand and works even when Check for updates is Never. To do this BrewxPort contacts `api.github.com` and GitHub's download hosts.
+
+It installs a newer release only if the same team signed it and Apple notarized it. If a check or download fails, you keep the copy you have.
+
+| When updates are found | What BrewxPort does |
+|------------------------|---------------------|
+| Notify me | Shows a banner on Updates, a line in the menu bar menu and, with notifications on, one notification. It installs when you click Update. |
+| Update what doesn't need a password, or Update everything | For a copy you own, it downloads and checks the update in the background, then swaps it in and restarts only while its window and Settings are closed and nothing is running. A copy installed from the pkg needs your password instead (see below). |
+
+When you click Update yourself, BrewxPort restarts straight away. Update All never includes BrewxPort, though the menu bar badge counts it.
+
+- A copy installed from the pkg belongs to the system, so updating it needs your administrator password. Under Update everything it's the last step of the run, and that run's password sheet says BrewxPort restarts afterwards. In the other modes the update is marked as needing your password.
+- A copy that can't update itself, such as one still in Downloads, on a disk image or on a read-only volume, tells you to move it to Applications. A copy already in Applications that this account can't replace, such as one another account installed, tells you how to update it instead.
+
+This release is the first that updates itself, so install it by hand. If the Helper page then says an older copy of BrewxPort's helper is still running, switch BrewxPort off and on in System Settings > General > Login Items & Extensions, or restart your Mac. Later updates keep the helper's approval.
 
 ## Language tools
 

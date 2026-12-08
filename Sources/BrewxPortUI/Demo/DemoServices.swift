@@ -106,7 +106,10 @@ public enum DemoServices {
                                macOSMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion),
             cltPresent: { true }, receipts: NoReceipts(), setupProblem: nil, isDemo: true,
             scheduler: DemoScheduler(), notifier: DemoNotifier(), loginItem: DemoLoginItem(),
-            conditions: DemoConditions())
+            conditions: DemoConditions(),
+            // The demo never looks for or installs BrewxPort's own updates, so it never restarts it either.
+            relauncher: nil, selfUpdates: nil, selfUpdateLocation: { .cantUpdate(reason: "") }, canSelfUpdate: false,
+            selfUpdateInstaller: nil)
     }
 
     /// Where each engine's tools live in demo mode, for every engine: the switch has no default, so a new engine

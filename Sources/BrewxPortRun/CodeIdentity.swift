@@ -38,6 +38,18 @@ public enum CodeIdentity {
     public static let developerIDClause =
         "certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
 
+    /// True when this process's own signature satisfies `requirement` (`SecCodeCopySelf`, then
+    /// `SecCodeCheckValidity`). False for any failure, a requirement that doesn't compile included, so callers fail
+    /// closed.
+    public static func selfSatisfies(_ requirement: String) -> Bool {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return false }
+        var compiled: SecRequirement?
+        guard SecRequirementCreateWithString(requirement as CFString, [], &compiled) == errSecSuccess, let compiled
+        else { return false }
+        return SecCodeCheckValidity(code, [], compiled) == errSecSuccess
+    }
+
     /// `identifier "<identifier>" and anchor apple generic and certificate leaf[subject.OU] = "<team>" and
     /// <developerIDClause>`, or nil when `team` isn't a team identifier. `scripts/build-app.sh` and
     /// `Tests/scripts/test-build-app.sh` write the same string; change all three together.

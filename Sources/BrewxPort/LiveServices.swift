@@ -25,6 +25,7 @@ enum LiveServices {
         let passwords = PromptPasswordProvider()
         var executor: (any RunExecuting)?
         var helper: (any HelperManaging)?
+        var installer: SelfUpdateInstaller?
         var setupProblem: String?
         // Both requirements come from this app's own signature. Without a team there's no safe requirement, so
         // nothing privileged is set up at all (fail closed, never a nil requirement).
@@ -33,11 +34,21 @@ enum LiveServices {
            let askpassRequirement = CodeIdentity.requirement(identifier: CodeIdentity.askpassIdentifier, team: team) {
             let connection = LiveHelperConnection(helperRequirement: helperRequirement)
             helper = HelperRegistration(service: LiveDaemonService(), connection: connection)
+            // The in-process update reports its stages and any failure's reason through the step's own log, so
+            // the tools' raw output isn't wanted there. Nothing is being prepared yet, so what an earlier launch
+            // left staged goes: a staged update never outlives the copy that verified it.
+            SelfUpdateInstaller.clearStaging()
+            let live = SelfUpdateInstaller.live(onOutput: { _ in })
+            installer = live
             executor = RunSession(runner: runner, helper: connection, passwords: passwords,
-                                  askpassPath: askpassPath, askpassRequirement: askpassRequirement)
+                                  askpassPath: askpassPath, askpassRequirement: askpassRequirement,
+                                  selfUpdater: live)
         } else {
             setupProblem = unsignedProblem
         }
+        let canSelfUpdate = Services.selfUpdateAllowed(
+            isDemo: false, developmentMac: StartupPolicy.isDevelopmentMac(), team: CodeIdentity.ownTeamIdentifier(),
+            satisfies: CodeIdentity.selfSatisfies)
         return Services(
             engines: engines, catalog: catalog, executor: executor, helper: helper, passwords: passwords,
             isAdministrator: AdminMembership.currentUserIsAdmin, store: DefaultsStore(), path: path,
@@ -48,7 +59,21 @@ enum LiveServices {
             scheduler: LiveBackgroundScheduler(), notifier: LiveUpdateNotifier(), loginItem: LiveLoginItem(),
             conditions: LiveSystemConditions(),
             // The same login shell the PATH resolver asks; nothing extra is run to find it.
-            shellPath: ShellPathEditor(home: FileManager.default.homeDirectoryForCurrentUser, shell: path.loginShell))
+            shellPath: ShellPathEditor(home: FileManager.default.homeDirectoryForCurrentUser, shell: path.loginShell),
+            relauncher: Relauncher(),
+            selfUpdates: canSelfUpdate ? SelfUpdateSource.live(feedOverride: testUpdateFeed()) : nil,
+            selfUpdateLocation: {
+                SelfUpdateLocation.classify(SelfUpdateLocation.liveFacts(for: Bundle.main.bundleURL, userUID: getuid()))
+            },
+            canSelfUpdate: canSelfUpdate, selfUpdateInstaller: canSelfUpdate ? installer : nil)
+    }
+
+    /// The `file://` release feed VM rounds point the app at (`BrewxPortTestUpdateFeed` in its own preferences);
+    /// nil for anything else. Every check on what it offers still applies, so it can only ever lead to a newer,
+    /// notarized BrewxPort from the same team.
+    static func testUpdateFeed() -> URL? {
+        HelperAppReplacer.feedOverride(from: CFPreferencesCopyAppValue(HelperAppReplacer.testFeedKey as CFString,
+                                                                       CodeIdentity.appIdentifier as CFString))
     }
 
     /// The login shell's PATH and tool variables, asked for once, the first time Installed loads or a language engine

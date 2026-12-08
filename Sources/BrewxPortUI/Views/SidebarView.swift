@@ -12,7 +12,7 @@ struct SidebarView: View {
             Section("Library") {
                 Label("Discover", systemImage: "magnifyingglass").tag(SidebarItem.discover)
                 Label("Updates", systemImage: "arrow.down.circle")
-                    .badge(model.updates.badgeCount)
+                    .badge(model.badgeCount)
                     .tag(SidebarItem.updates)
                 Label("Installed", systemImage: "checkmark.rectangle.stack").tag(SidebarItem.installed)
                 Label("Bundles", systemImage: "archivebox").tag(SidebarItem.bundles)
@@ -101,7 +101,7 @@ private struct HelperRow: View {
     private var statusColor: Color {
         switch state {
         case .enabled?: .green
-        case .requiresApproval?, .failed?: .orange
+        case .requiresApproval?, .failed?, .oldHelperRunning?: .orange
         case nil, .notRegistered?, .outdated?: .secondary
         }
     }

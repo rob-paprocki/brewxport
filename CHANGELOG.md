@@ -7,6 +7,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-08
+
+**Upgrading:** Install this release by hand, because it's the first that updates itself. If the Helper page then says an older copy of BrewxPort's helper is still running, switch BrewxPort off and on in System Settings > General > Login Items & Extensions, or restart your Mac, and click Check again. Later updates keep the helper's approval.
+
+### Added
+
+- BrewxPort updates itself. Update checks, scheduled or Check Now, also look at the latest release on GitHub, and BrewxPort > Check for BrewxPort Updates… checks on demand, even when Check for updates is Never. It installs only a newer release that's signed by the same team and notarized by Apple, and a failed check or download leaves your current copy alone.
+- With Notify me, a new BrewxPort shows as a banner on Updates, a line in the menu bar menu and, if notifications are on, one notification, and installs when you click Update. With Update what doesn't need a password or Update everything, a copy you own downloads and checks the update in the background, then installs and restarts only while the window and Settings are closed and nothing is running. Your own Update click restarts straight away.
+- A copy installed from the pkg belongs to the system, so its update needs your administrator password. Under Update everything it's the last step of the run, and that run's password sheet says BrewxPort restarts afterwards. A copy that can't update itself, such as one in Downloads, on a disk image or on a read-only volume, tells you to move it to Applications. A copy in Applications that this account can't replace, such as one another account installed, says so instead of telling you to move it.
+- Update All never includes BrewxPort, though the menu bar badge counts it.
+
+### Fixed
+
+- If you replace BrewxPort while its helper is running, the helper now quits, and macOS starts the new one the next time BrewxPort needs it. Before, the helper stopped working until you restarted your Mac. A helper from 0.8.3 or earlier doesn't quit like this. The Helper page says when one is still running, and switching BrewxPort off and on in Login Items ends it.
+- When BrewxPort can't reach its helper, the Helper page now says why, instead of "BrewxPort.LiveHelperError error 1".
+- If macOS refuses to register the helper with "Operation not permitted", the Helper page now says to switch BrewxPort off and on in Login Items, instead of saying the helper isn't set up yet. Then Check again registers it.
+
 ## [0.8.3] - 2026-12-06
 
 **Upgrading:** Nothing to do.

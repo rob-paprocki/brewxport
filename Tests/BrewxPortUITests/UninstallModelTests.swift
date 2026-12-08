@@ -355,7 +355,7 @@ import BrewxPortRun
         #expect(Self.names(s.executor.runs[0].steps) == ["wget", "libidn2"])
         // The left-out MacPorts removal is said once, and not reported as a failed removal.
         #expect(s.model.run.problems.count == 1)
-        #expect(s.model.run.problems[0].contains("need an administrator account"))
+        #expect(s.model.run.problems[0].contains("needs an administrator account"))
         #expect(!s.model.run.problems.contains { $0.contains("failed") })
     }
 
@@ -369,6 +369,6 @@ import BrewxPortRun
         #expect(s.executor.runs.isEmpty)
         #expect(s.model.run.panelVisible)
         #expect(s.model.run.headline == "Nothing ran")
-        #expect(s.model.run.problems == ["Skipped MacPorts: curl: they need an administrator account, and this one isn't."])
+        #expect(s.model.run.problems == ["Skipped MacPorts: curl: it needs an administrator account, and this one isn't."])
     }
 }

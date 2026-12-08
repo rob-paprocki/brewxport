@@ -220,7 +220,20 @@ final class FakeRunExecutor: RunExecuting, @unchecked Sendable {
     }
     private var _asksVerifier = false
 
+    /// Asked as each run starts; its answers are `observed`, in the order of `runs`.
+    var observe: (@Sendable () -> Bool)? {
+        get { lock.withLock { _observe } }
+        set { lock.withLock { _observe = newValue } }
+    }
+    private var _observe: (@Sendable () -> Bool)?
+    var observed: [Bool] { lock.withLock { _observed } }
+    private var _observed: [Bool] = []
+
     func run(_ steps: [RunStep], reason: String, verify: @escaping InstalledVerifier) -> AsyncStream<RunEvent> {
+        if let observe = lock.withLock({ _observe }) {
+            let seen = observe()
+            lock.withLock { _observed.append(seen) }
+        }
         let (events, hang, asks) = lock.withLock { () -> ([RunEvent], Bool, Bool) in
             _runs.append((steps, reason))
             _verifiers.append(verify)
@@ -480,6 +493,8 @@ final class FakeHelperManager: HelperManaging, @unchecked Sendable {
     private var reinstallStates: [HelperState]
     private var _refreshCount = 0, _ensureCount = 0, _reinstallCount = 0, _openCount = 0
     private var _holdEnsure = false
+    private var _underwayCalls: [Bool] = []
+    private var _ensureSawUnderway: [Bool] = []
     private var ensureWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(refresh: [HelperState] = [.enabled], ensure: [HelperState] = [.enabled],
@@ -493,6 +508,11 @@ final class FakeHelperManager: HelperManaging, @unchecked Sendable {
     var ensureCount: Int { lock.withLock { _ensureCount } }
     var reinstallCount: Int { lock.withLock { _reinstallCount } }
     var openCount: Int { lock.withLock { _openCount } }
+    /// Every `setSelfUpdateUnderway` call, in order.
+    var underwayCalls: [Bool] { lock.withLock { _underwayCalls } }
+    var selfUpdateUnderway: Bool { lock.withLock { _underwayCalls.last ?? false } }
+    /// Whether BrewxPort's own update was underway when each `ensureRegistered()` began.
+    var ensureSawUnderway: [Bool] { lock.withLock { _ensureSawUnderway } }
 
     private static func next(_ states: inout [HelperState]) -> HelperState {
         states.count > 1 ? states.removeFirst() : (states.first ?? .notRegistered)
@@ -502,7 +522,11 @@ final class FakeHelperManager: HelperManaging, @unchecked Sendable {
         lock.withLock { _refreshCount += 1; return Self.next(&refreshStates) }
     }
     func ensureRegistered() async -> HelperState {
-        let state = lock.withLock { _ensureCount += 1; return Self.next(&ensureStates) }
+        let state = lock.withLock {
+            _ensureCount += 1
+            _ensureSawUnderway.append(_underwayCalls.last ?? false)
+            return Self.next(&ensureStates)
+        }
         await withCheckedContinuation { (waiter: CheckedContinuation<Void, Never>) in
             let held = lock.withLock { () -> Bool in
                 if _holdEnsure { ensureWaiters.append(waiter) }
@@ -531,6 +555,7 @@ final class FakeHelperManager: HelperManaging, @unchecked Sendable {
         lock.withLock { _reinstallCount += 1; return Self.next(&reinstallStates) }
     }
     func openLoginItems() { lock.withLock { _openCount += 1 } }
+    func setSelfUpdateUnderway(_ underway: Bool) { lock.withLock { _underwayCalls.append(underway) } }
 }
 
 /// `PasswordPrompting` that answers with a scripted password (nil cancels) and records the reasons.
@@ -648,4 +673,116 @@ final class FakeHelperManager: HelperManaging, @unchecked Sendable {
 
     /// The system reports a change (lock, unlock, wake, power).
     func change() { onChange?() }
+}
+
+/// Records each relaunch and each fallback open instead of spawning or opening anything; they throw `error` and
+/// `openError` when set.
+final class FakeRelauncher: Relaunching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls: [(app: URL, openWindow: Bool)] = []
+    private var _opens: [(app: URL, openWindow: Bool)] = []
+    private var _error: Error?
+    private var _openError: Error?
+
+    var calls: [(app: URL, openWindow: Bool)] { lock.withLock { _calls } }
+    var opens: [(app: URL, openWindow: Bool)] { lock.withLock { _opens } }
+    var error: Error? {
+        get { lock.withLock { _error } }
+        set { lock.withLock { _error = newValue } }
+    }
+    var openError: Error? {
+        get { lock.withLock { _openError } }
+        set { lock.withLock { _openError = newValue } }
+    }
+
+    func relaunch(app: URL, openWindow: Bool) throws {
+        let error = lock.withLock { () -> Error? in
+            _calls.append((app, openWindow))
+            return _error
+        }
+        if let error { throw error }
+    }
+
+    @MainActor func openNewInstance(app: URL, openWindow: Bool) async throws {
+        let error = lock.withLock { () -> Error? in
+            _opens.append((app, openWindow))
+            return _openError
+        }
+        if let error { throw error }
+    }
+}
+
+/// `SelfUpdateInstalling` that touches no file. `prepare` records the version, waits at `gate` when one is set, then
+/// throws `error` or returns `staged(version)`; `discard` records what it was given. The run's own steps go to the
+/// fake executor, so `install` and `swap` only record.
+final class FakeSelfUpdateInstaller: SelfUpdateInstalling, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _prepared: [String] = []
+    private var _discarded: [StagedSelfUpdate] = []
+    private var _error: SelfUpdateError?
+    private var _gate: Gate?
+
+    /// What a prepare of `version` stages (a path nothing reads).
+    static func staged(_ version: String) -> StagedSelfUpdate {
+        StagedSelfUpdate(version: version,
+                         app: URL(fileURLWithPath: "/nonexistent/staging/\(version)/unpacked/BrewxPort.app"))
+    }
+
+    var prepared: [String] { lock.withLock { _prepared } }
+    var discarded: [StagedSelfUpdate] { lock.withLock { _discarded } }
+    var error: SelfUpdateError? {
+        get { lock.withLock { _error } }
+        set { lock.withLock { _error = newValue } }
+    }
+    var gate: Gate? {
+        get { lock.withLock { _gate } }
+        set { lock.withLock { _gate = newValue } }
+    }
+
+    func prepare(_ offer: SelfUpdateOffer, log: @Sendable (String) -> Void) async throws(SelfUpdateError)
+        -> StagedSelfUpdate {
+        let gate = lock.withLock { () -> Gate? in
+            _prepared.append(offer.version)
+            return _gate
+        }
+        await gate?.wait()
+        if let error { throw error }
+        return Self.staged(offer.version)
+    }
+
+    func install(_ offer: SelfUpdateOffer, log: @Sendable (String) -> Void) async throws(SelfUpdateError) {}
+
+    func swap(_ staged: StagedSelfUpdate, log: @Sendable (String) -> Void) async throws(SelfUpdateError) {}
+
+    func discard(_ staged: StagedSelfUpdate) { lock.withLock { _discarded.append(staged) } }
+}
+
+/// `SelfUpdateChecking` that answers with `offer`, or throws `error` when it's set, and keeps the running version of
+/// every question.
+final class FakeSelfUpdates: SelfUpdateChecking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _offer: SelfUpdateOffer?
+    private var _error: Error?
+    private var _asked: [String] = []
+
+    init(offer: SelfUpdateOffer? = nil) { _offer = offer }
+
+    var offer: SelfUpdateOffer? {
+        get { lock.withLock { _offer } }
+        set { lock.withLock { _offer = newValue } }
+    }
+    var error: Error? {
+        get { lock.withLock { _error } }
+        set { lock.withLock { _error = newValue } }
+    }
+    var asked: [String] { lock.withLock { _asked } }
+
+    func latest(running: String) async throws -> SelfUpdateOffer? {
+        let (offer, error) = lock.withLock { () -> (SelfUpdateOffer?, Error?) in
+            _asked.append(running)
+            return (_offer, _error)
+        }
+        if let error { throw error }
+        return offer
+    }
 }

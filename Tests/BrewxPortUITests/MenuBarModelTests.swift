@@ -347,6 +347,83 @@ import BrewxPortRun
         #expect(MenuBarLabel.badge(count: 0, running: true) == "•")
     }
 
+    @Test func runningSelfUpdateSaysUpdatingBrewxPort() async {
+        // Worded by what it is, not as a Homebrew step or a title after "Updating…".
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget], executor: executor)
+        let plan = ActionPlan(steps: [PlanFixtures.selfUpdate(systemOwned: false)], problems: [], notes: [],
+                              reason: "x")
+        #expect(h.model.start(plan))
+        #expect(await waitUntil { h.model.run.steps.first?.state == .running })
+        #expect(h.items.first == .text("Updating BrewxPort…"))
+        executor.finish([.finished(0, -1), .done])
+        #expect(await waitUntil { !h.model.run.isRunning })
+    }
+
+    // MARK: BrewxPort's own update
+
+    @Test func menuShowsSelfUpdateLine() async {
+        let h = await harness([wget])
+        h.model.selfUpdate = .available(PlanFixtures.offer, .userOwned(F.selfUpdateApp))
+        // Above the package lines, which are as they were.
+        #expect(h.items == [.button("BrewxPort 0.9.0 is ready", .updateBrewxPort, enabled: true), .divider,
+                            .text("1 update"), .button("Homebrew  1  Update", .update(.homebrew)),
+                            .button("Update All", .update(nil))] + Self.tail())
+        // Also with no package updates, and a copy that can't update keeps the line (it opens the window).
+        let empty = await harness([])
+        empty.model.selfUpdate = .available(PlanFixtures.offer, .cantUpdate(reason: "Move it."))
+        #expect(empty.items.first == .button("BrewxPort 0.9.0 is ready", .updateBrewxPort, enabled: true))
+        #expect(empty.items.dropFirst().first == .divider)
+        // The action starts the update for a copy that can; one that can't opens the window for the reason.
+        MenuBarItems.perform(.updateBrewxPort, model: empty.model)
+        #expect(empty.opens.count == 1)
+        #expect(empty.executor.runs.isEmpty)
+    }
+
+    @Test func menuLineHiddenDuringRun() async {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget], executor: executor)
+        h.model.selfUpdate = .available(PlanFixtures.offer, .userOwned(F.selfUpdateApp))
+        let plan = ActionPlan(steps: [PlanFixtures.selfUpdate(systemOwned: false)], problems: [], notes: [],
+                              reason: "x")
+        #expect(h.model.start(plan))
+        #expect(await waitUntil { h.model.run.steps.first?.state == .running })
+        #expect(h.items.first == .text("Updating BrewxPort…"))
+        #expect(!h.items.contains(.button("BrewxPort 0.9.0 is ready", .updateBrewxPort, enabled: true)))
+        executor.finish([.finished(0, -1), .done])
+        #expect(await waitUntil { !h.model.run.isRunning })
+    }
+
+    @Test func badgeCountsSelfUpdate() async {
+        let h = await harness([wget, jq])
+        #expect(h.model.badgeCount == 2)
+        h.model.selfUpdate = .available(PlanFixtures.offer, .userOwned(F.selfUpdateApp))
+        #expect(h.model.badgeCount == 3)
+        // A copy that can't update counts too, and so does one with no package updates.
+        h.model.selfUpdate = .available(PlanFixtures.offer, .cantUpdate(reason: "Move it."))
+        #expect(h.model.badgeCount == 3)
+        let empty = await harness([])
+        empty.model.selfUpdate = .available(PlanFixtures.offer, .systemOwned(F.selfUpdateApp))
+        #expect(empty.model.badgeCount == 1)
+    }
+
+    @Test func commandAlwaysEnabledOutsideRuns() async {
+        let executor = FakeRunExecutor(events: [.started(0)], hang: true)
+        let h = await harness([wget], executor: executor)
+        // Whether or not an update is known.
+        #expect(h.model.canCheckForBrewxPortUpdates)
+        h.model.selfUpdate = .available(PlanFixtures.offer, .userOwned(F.selfUpdateApp))
+        #expect(h.model.canCheckForBrewxPortUpdates)
+        let plan = ActionPlan(steps: [PlanFixtures.selfUpdate(systemOwned: false)], problems: [], notes: [],
+                              reason: "x")
+        #expect(h.model.start(plan))
+        #expect(await waitUntil { h.model.run.isRunning })
+        #expect(!h.model.canCheckForBrewxPortUpdates)
+        executor.finish([.finished(0, -1), .done])
+        #expect(await waitUntil { !h.model.run.isRunning })
+        #expect(h.model.canCheckForBrewxPortUpdates)
+    }
+
     @Test func waitingForPasswordShowsInMenuAndPanel() async {
         let executor = FakeRunExecutor(events: [], hang: true)
         let h = await harness([curl], executor: executor)

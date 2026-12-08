@@ -14,8 +14,8 @@ public struct RunLog: Sendable, Equatable {
     public private(set) var openStep: Int?
     private let titles: [String]
     private let operations: [PackageOperation]
-    /// Which steps are check steps, MacPorts' catalogue refresh or Homebrew's refresh. Their titles say what they do,
-    /// so they're logged without a verb.
+    /// Which steps are check steps, MacPorts' catalogue refresh, Homebrew's refresh or BrewxPort's own update. Their
+    /// titles say what they do, so they're logged without a verb.
     private let titledAlone: [Bool]
     /// Which steps are a MacPorts catalogue refresh that later upgrades wait on. When one fails, `RunSession` skips
     /// those upgrades without a word, so the log says why.
@@ -38,12 +38,12 @@ public struct RunLog: Sendable, Equatable {
     }
 
     /// Each step is worded by its operation: "Installing", "Updating" or "Removing". A check step, MacPorts' catalogue
-    /// refresh and Homebrew's refresh are logged by their titles alone.
+    /// refresh, Homebrew's refresh and BrewxPort's own update are logged by their titles alone.
     public init(steps: [RunStep]) {
         self.titles = steps.map(\.title)
         self.operations = steps.map(\.operation)
         self.titledAlone = steps.map {
-            $0.verifyInstalled != nil || $0.isMacPortsCatalogueRefresh || $0.isHomebrewRefresh
+            $0.selfUpdate != nil || $0.verifyInstalled != nil || $0.isMacPortsCatalogueRefresh || $0.isHomebrewRefresh
         }
         self.homebrewRefreshes = steps.map(\.isHomebrewRefresh)
         self.refreshesGatingUpgrades = steps.indices.map { index in

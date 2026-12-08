@@ -93,6 +93,26 @@ public enum LaunchMode: Equatable {
         return .normal
     }
 
+    /// How a launch right after a self-update was asked to look. The relauncher passes one of these flags.
+    public enum AfterUpdate: Equatable, Sendable {
+        /// `--after-update`: like a login item, window closed.
+        case quiet
+        /// `--after-update-window`: the window opens.
+        case window
+    }
+
+    public static let afterUpdateFlag = "--after-update"
+    public static let afterUpdateWindowFlag = "--after-update-window"
+    /// The store key holding the version BrewxPort was just updated to, for the one-time "updated" note.
+    public static let updatedToVersionKey = "updatedToVersion"
+
+    /// The after-update flag in `arguments` (program path first), if any. The window flag wins when both are given.
+    public static func afterUpdate(_ arguments: [String]) -> AfterUpdate? {
+        let flags = arguments.dropFirst()
+        if flags.contains(afterUpdateWindowFlag) { return .window }
+        return flags.contains(afterUpdateFlag) ? .quiet : nil
+    }
+
     /// macOS opened BrewxPort as a login item: the launch's open-application Apple event says so in its property
     /// data (`keyAELaunchedAsLogInItem`). The app passes `NSAppleEventManager.shared().currentAppleEvent` from
     /// `applicationDidFinishLaunching`, the first moment it's there: in `main` and `applicationWillFinishLaunching`

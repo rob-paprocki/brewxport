@@ -220,7 +220,7 @@ extension RunController {
         #expect(!run.isRunning)
         #expect(gate.calls == 0)
         #expect(run.log.lines.map(\.text) == [
-            "Skipped Upgrade curl: they need an administrator account, and this one isn't."
+            "Skipped Upgrade curl: it needs an administrator account, and this one isn't."
         ])
         #expect(executor.runs.isEmpty)
     }
@@ -242,6 +242,32 @@ extension RunController {
         #expect(run.log.lines.first?.text
                 == "Skipped Upgrade curl. MacPorts updates need BrewxPort's helper, and it isn't ready: "
                     + "This copy of BrewxPort isn't signed.")
+    }
+
+    @Test func selfUpdateRowAndPromptFollowWhatRuns() async {
+        let executor = FakeRunExecutor(events: [.started(0), .finished(0, 0), .done])
+        let run = Self.controller(executor)
+        let plan = Self.plan([F.cask(), F.selfUpdate(systemOwned: true)])
+        let base = "BrewxPort needs an administrator password to update these packages."
+        #expect(plan.reason == base + " BrewxPort restarts when it's done.")
+        // The helper isn't ready: the update is left out, so the cask's prompt doesn't promise a restart.
+        #expect(run.start(plan, helper: .requiresApproval))
+        #expect(await waitUntil { !run.isRunning })
+        #expect(executor.runs.map(\.steps) == [[F.cask()]])
+        #expect(executor.runs.first?.reason == base)
+        #expect(!run.selfUpdateSucceeded)
+        // The helper is ready: the prompt says it restarts, and the update's row is marked.
+        executor.events = [.started(0), .finished(0, 0), .started(1), .finished(1, 0), .done]
+        #expect(run.start(plan, helper: .enabled))
+        #expect(await waitUntil { !run.isRunning })
+        #expect(executor.runs.last?.reason == plan.reason)
+        #expect(run.steps.map(\.isSelfUpdate) == [false, true])
+        #expect(run.selfUpdateSucceeded)
+        // It failed: not succeeded.
+        executor.events = [.started(0), .finished(0, 0), .started(1), .finished(1, -1), .done]
+        #expect(run.start(plan, helper: .enabled))
+        #expect(await waitUntil { !run.isRunning })
+        #expect(!run.selfUpdateSucceeded)
     }
 
     @Test func helperOnlyRunWithoutHelperEndsWithoutRunning() async {
@@ -268,6 +294,10 @@ extension RunController {
         #expect(run.helperNeedsApproval)
         run.openLoginItems()
         #expect(opened == 1)
+        // An older helper still running is cleared in Login Items as well.
+        #expect(run.start(Self.plan([F.port("curl")]), helper: .oldHelperRunning))
+        #expect(await waitUntil { !run.isRunning })
+        #expect(run.helperNeedsApproval)
         for state: HelperState in [.enabled, .failed("no answer")] {
             #expect(run.start(Self.plan([F.port("curl")]), helper: state))
             #expect(await waitUntil { !run.isRunning })
