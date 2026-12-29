@@ -139,6 +139,15 @@ private func ref(_ name: String, engine: EngineID = .nanobrew, kind: PackageKind
         #expect(pkgs.map(\.latestVersion) == ["26.14.0", "2.0"])
     }
 
+    /// nb 0.1.216 prints "app updated itself" lines on stdout above the JSON, for each cask whose app is already newer.
+    @Test func outdatedSkipsTheLinesAboveTheJSON() async throws {
+        let (e, _) = engine([["outdated", "--json"]: ok(try fixture("outdated-self-updated-cask.txt"))])
+        let pkgs = try await e.listOutdated()
+        #expect(pkgs.map(\.id) == [ref("markedit", kind: .cask)])
+        #expect(pkgs.map(\.installedVersion) == ["1.37.1"])
+        #expect(pkgs.map(\.latestVersion) == ["1.38.0"])
+    }
+
     @Test func rejectsUnknownSchema() async {
         let v2 = ok(#"{"schema":2,"packages":[]}"#)
         let (e, _) = engine([["list", "--json"]: v2, ["outdated", "--json"]: v2, ["search", "--json", "x"]: v2])
@@ -166,20 +175,20 @@ private func ref(_ name: String, engine: EngineID = .nanobrew, kind: PackageKind
         #expect(!msg.contains("0.1.216"))
     }
 
-    @Test func missingSchemaMentionsMinimumVersion() async throws {
+    @Test func missingSchemaIsNotTheExpectedJSON() async throws {
         let (e, _) = engine([["list", "--json"]: ok(#"{"packages":[]}"#)])
-        let msg = try #require(await message(e))
-        #expect(msg.contains("0.1.216"))
+        #expect(await message(e) == "Couldn't read nb list output: it isn't the JSON BrewxPort expects.")
     }
 
-    @Test func plainTextOutputThrowsMentioningMinimumVersion() async {
+    @Test func plainTextOutputIsNotTheExpectedJSON() async {
         let (e, _) = engine([["list", "--json"]: ok("figlet 2.2.5\ntree 2.3.2\n")])
         do {
             _ = try await e.listInstalled()
             Issue.record("expected throw")
         } catch let err as EngineError {
             #expect(err.engine == .nanobrew)
-            #expect(err.message.contains("0.1.216"))
+            // No version advice: an nb without `--json` is already refused as too old.
+            #expect(err.message == "Couldn't read nb list output: it isn't the JSON BrewxPort expects.")
         } catch { Issue.record("wrong error \(error)") }
     }
 

@@ -7,6 +7,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
+**Upgrading:** Nothing to do.
+
+### Fixed
+
+- Updates lists nanobrew's packages again when an app nanobrew installed, such as Google Chrome, has updated itself. nanobrew 0.1.216 puts a line about that above its answer, so BrewxPort couldn't read any of it and asked for nanobrew 0.1.216 even if you had it.
+
 ## [0.9.0] - 2026-12-08
 
 **Upgrading:** Install this release by hand, because it's the first that updates itself. If the Helper page then says an older copy of BrewxPort's helper is still running, switch BrewxPort off and on in System Settings > General > Login Items & Extensions, or restart your Mac, and click Check again. Later updates keep the helper's approval.

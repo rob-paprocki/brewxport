@@ -65,15 +65,13 @@ public struct NanobrewEngine: Engine, DependentsMapping {
         }
     }
 
-    private static let upgradeHint = "BrewxPort needs nanobrew 0.1.216 or newer for JSON output"
-
     // MARK: detect
 
     /// nanobrew from Homebrew's tap before `nb init`: `nb help` works, but nothing else does until the tree exists.
     static let needsInit = "Homebrew installed nanobrew, but it isn't set up yet. Run `sudo nb init` in Terminal, "
         + "then click Check again."
 
-    /// The oldest nanobrew BrewxPort drives: the first with the `--json` output it reads (`upgradeHint`).
+    /// The oldest nanobrew BrewxPort drives: the first with the `--json` output it reads.
     static let minimumVersion = "0.1.216"
 
     /// Whether BrewxPort drives this nanobrew: `minimumVersion` or later.
@@ -294,15 +292,22 @@ public struct NanobrewEngine: Engine, DependentsMapping {
             if what == "info" { throw EngineError(engine: .nanobrew, message: "nb info printed nothing") }
             return Data()
         }
-        let data = Data(text.utf8)
-        // Schema first: older nb prints plain text (no JSON, no schema), newer nb may print another schema.
+        let data = Data(Self.json(in: text).utf8)
+        // Schema first: a newer nb may print another schema. An nb too old for `--json` never gets here (`detect`).
         guard let probe = try? JSONDecoder().decode(SchemaProbe.self, from: data) else {
-            throw EngineError(engine: .nanobrew, message: "Couldn't read nb \(what) output. \(Self.upgradeHint).")
+            throw EngineError(engine: .nanobrew, message: "Couldn't read nb \(what) output: it isn't the JSON BrewxPort expects.")
         }
         guard probe.schema == 1 else {
             throw EngineError(engine: .nanobrew, message: "nb \(what): unsupported nanobrew output schema \(probe.schema)")
         }
         return data
+    }
+
+    /// nb's JSON document, from the first line that opens it. nb 0.1.216 prints "    <cask>: app updated itself to …"
+    /// lines above it on stdout, even with `--json`. Text with no such line is returned whole, to fail as not JSON.
+    private static func json(in text: String) -> Substring {
+        guard let start = text.range(of: "(?m)^\\{", options: .regularExpression) else { return text[...] }
+        return text[start.lowerBound...]
     }
 
     /// nb also lists `deb` packages; BrewxPort has no kind for them.

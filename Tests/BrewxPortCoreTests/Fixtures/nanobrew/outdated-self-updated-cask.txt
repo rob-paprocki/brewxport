@@ -1,0 +1,2 @@
+    google-chrome: app updated itself to 159.0.8154.113; skipping 159.0.8154.113
+{"schema":1,"packages":[{"name":"markedit","kind":"cask","installed":"1.37.1","latest":"1.38.0","pinned":false,"upgrade_supported":true,"unsupported_reason":null}]}
